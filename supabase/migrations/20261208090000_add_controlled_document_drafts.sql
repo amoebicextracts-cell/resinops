@@ -59,7 +59,7 @@ alter table public.signature_records drop constraint if exists signature_records
 alter table public.signature_records add constraint signature_records_document_type_check
   check (document_type in ('batch_record', 'sop', 'deviation', 'qc_test', 'controlled_document'));
 
--- 3. Version ordering helper: '1.10' > '1.9', '0.3' < '1.0' ------------------
+-- 3. Version ordering helper: '1.10' > '1.9', '0.3' < '1.0', '1.0' = '1.0.0'
 
 create or replace function private.controlled_document_version_key(p_label text)
 returns int[]
@@ -67,8 +67,11 @@ language sql
 immutable
 set search_path = ''
 as $$
-  select array_agg(part::int order by ord)
-  from unnest(string_to_array(p_label, '.')) with ordinality as t(part, ord)
+  -- Always three parts, missing ones as 0, so 1 = 1.0 = 1.0.0 -- the same
+  -- rule as compareVersionLabels() in src/lib/documentControl.js. Labels
+  -- are validated to at most three numeric parts.
+  select array[coalesce(p[1], '0')::int, coalesce(p[2], '0')::int, coalesce(p[3], '0')::int]
+  from (select string_to_array(p_label, '.') as p) as parts
 $$;
 
 -- 4. Promotion to current (existing path), now also retiring stale drafts --
@@ -219,7 +222,7 @@ begin
          approved_at = now(),
          approval_signature_id = p_signature_id,
          promoted_at = now(),
-         effective_date = coalesce(p_effective_date, v.effective_date, current_date)
+         effective_date = coalesce(p_effective_date, current_date)
    where id = p_version_id
   returning * into v;
 

@@ -1,7 +1,7 @@
 begin;
 
 create extension if not exists pgtap with schema extensions;
-select plan(24);
+select plan(25);
 
 insert into auth.users (
   id, instance_id, aud, role, email, encrypted_password,
@@ -59,6 +59,8 @@ select throws_ok(
   null,
   'a version cannot attach to another facility''s document'
 );
+
+select is(private.controlled_document_version_key('1.0'), private.controlled_document_version_key('1.0.0'), 'version numbers compare with missing parts as zero (1.0 = 1.0.0)');
 
 -- ---- Drafts and signed approval (facility B's document, current v1.0) ----
 

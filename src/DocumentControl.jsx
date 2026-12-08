@@ -78,16 +78,25 @@ function buildApprovalPdf({ doc, version, effectiveDate, label }) {
   const lines = [
     `Document key: ${doc.doc_key}`,
     `Version approved: ${version.version_label} (was DRAFT)`,
-    `Effective date: ${effectiveDate || "date of approval"}`,
+    `Effective date: ${effectiveDate || new Date().toISOString().slice(0, 10)}`,
     `File: ${version.file_name}`,
     `File SHA-256: ${version.sha256}`,
     `Uploaded: ${version.created_at ? new Date(version.created_at).toISOString() : "—"}`,
   ];
   lines.forEach(l => { pdf.text(pdf.splitTextToSize(l, 180), 14, y); y += 6; });
   y += 4; pdf.setFont(undefined, "bold"); pdf.text("Changelog", 14, y); pdf.setFont(undefined, "normal"); y += 6;
-  pdf.setFontSize(9); pdf.text(pdf.splitTextToSize(version.changelog || "", 180), 14, y);
-  y = Math.max(y + 20, 200);
-  pdf.setFontSize(9); pdf.text(pdf.splitTextToSize(`Signed statement: ${label}. By signing I approve this exact file for use; it becomes the current version.`, 180), 14, y);
+  // Changelogs can run to 8,000 characters: flow them across pages.
+  const pageBottom = pdf.internal.pageSize.getHeight() - 16;
+  const writeLines = (text, size) => {
+    pdf.setFontSize(size);
+    for (const line of pdf.splitTextToSize(text, 180)) {
+      if (y > pageBottom) { pdf.addPage(); y = 16; }
+      pdf.text(line, 14, y); y += size * 0.5;
+    }
+  };
+  writeLines(version.changelog || "", 9);
+  y += 10;
+  writeLines(`Signed statement: ${label}. By signing I approve this exact file for use; it becomes the current version.`, 9);
   return pdf;
 }
 
@@ -252,7 +261,7 @@ export default function DocumentControl() {
             <div key={g.category} style={{ marginBottom: 14 }}>
               <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: ".05em", color: "var(--text-3)", fontWeight: 600, margin: "4px 0 6px" }}>{g.label} · {g.docs.length}</div>
               {g.docs.map(d => (
-                <button key={d.id} onClick={() => { setSelectedId(d.id); setVersionForm(null); setErr(""); }}
+                <button key={d.id} onClick={() => { setSelectedId(d.id); setVersionForm(null); setApproveForm(null); setErr(""); }}
                   style={{ display: "block", width: "100%", textAlign: "left", padding: "8px 10px", marginBottom: 4, borderRadius: 6, cursor: "pointer",
                     border: "1px solid " + (d.id === selectedId ? "var(--accent-2)" : "var(--border-2)"), background: d.id === selectedId ? "var(--surface-2)" : "transparent", color: "var(--text)" }}>
                   <div style={{ fontWeight: 600, fontSize: 13 }}>{d.title}{d.status === "retired" && <span style={{ fontSize: 10, color: "var(--text-3)" }}> · retired</span>}</div>
