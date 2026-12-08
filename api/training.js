@@ -38,6 +38,9 @@ import {
   isVideoComplete,
   joinQuiz,
   nextWatchedSeconds,
+  quizFullyAnswered,
+  quizKeyComplete,
+  sameQuiz,
   splitQuiz,
   validateAssign,
   validateFeedback,
@@ -97,6 +100,17 @@ async function loadModule(admin, facilityId, moduleId) {
   return { module: data };
 }
 
+// Mirrors private.training_content_locked(): someone has finished the
+// video or attempted the quiz. The database enforces the lock; this only
+// gives a clear message before an upload starts.
+const LOCKED_MESSAGE = 'People have already trained on this version, so its video and quiz are locked. Save the change as a new version.';
+async function contentLocked(admin, moduleId) {
+  const { data } = await admin.from('training_records').select('id')
+    .eq('module_id', moduleId).or('video_completed_at.not.is.null,quiz_attempts.gt.0,completed_at.not.is.null').limit(1);
+  return (data || []).length > 0;
+}
+const isLockError = error => String(error?.message || '').includes('content is locked');
+
 async function signedMediaUrls(admin, module, seconds) {
   const out = { videoUrl: null, captionsUrl: null };
   if (module.video_path) {
@@ -132,36 +146,38 @@ async function moduleSave(ctx) {
   if (m.durationSeconds !== undefined) row.duration_seconds = m.durationSeconds;
   if (m.passMark !== undefined) row.pass_mark = m.passMark;
   if (m.requiresSignoff !== undefined) row.requires_signoff = m.requiresSignoff;
-  let quizSplit = null;
-  if (m.questions !== undefined) {
-    quizSplit = splitQuiz(m.questions);
-    row.quiz = quizSplit.quiz;
-  }
+  let quizSplit = m.questions !== undefined ? splitQuiz(m.questions) : null;
 
   let saved;
   if (moduleId) {
     const found = await loadModule(admin, facilityId, moduleId);
     if (found.error) return sendApiError(res, found.status, found.error, requestId);
     const old = found.module;
-    // Once anyone has completed this version, what they were trained on
-    // is fixed: content changes need a new version (a new module row).
+    // The editor sends the quiz with every save; only treat it as a change
+    // if the questions or answers actually differ, so status-only saves
+    // (retiring, renaming) still work on a locked version.
+    if (quizSplit) {
+      const { data: key, error: keyError } = await admin.from('training_quiz_keys').select('answers').eq('module_id', moduleId).maybeSingle();
+      if (keyError) return sendApiError(res, 502, 'Unable to load the current quiz', requestId);
+      if (sameQuiz(old.quiz, key?.answers, quizSplit.quiz, quizSplit.answers)) quizSplit = null;
+    }
+    if (quizSplit) row.quiz = quizSplit.quiz;
     const contentChanged = row.version_label !== old.version_label || row.code !== old.code || quizSplit !== null
       || (row.duration_seconds !== undefined && row.duration_seconds !== old.duration_seconds)
-      || (row.pass_mark !== undefined && row.pass_mark !== old.pass_mark);
-    if (contentChanged) {
-      const { count } = await admin.from('training_records').select('id', { count: 'exact', head: true })
-        .eq('module_id', moduleId).not('completed_at', 'is', null);
-      if (count > 0) return sendApiError(res, 409, 'People have completed this version. Save the change as a new version instead.', requestId);
-    }
+      || (row.pass_mark !== undefined && row.pass_mark !== old.pass_mark)
+      || (row.requires_signoff !== undefined && row.requires_signoff !== old.requires_signoff);
+    if (contentChanged && await contentLocked(admin, moduleId)) return sendApiError(res, 409, LOCKED_MESSAGE, requestId);
     if (row.status === 'active' && !(old.video_path)) return sendApiError(res, 409, 'Upload the video before making the module active.', requestId);
     const { data, error } = await admin.from('training_modules').update(row).eq('id', moduleId).select('*').single();
     if (error?.code === '23505') return sendApiError(res, 409, `Version ${row.version_label} of ${row.code} already exists.`, requestId);
+    if (isLockError(error)) return sendApiError(res, 409, LOCKED_MESSAGE, requestId);
     if (error) {
       logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error);
       return sendApiError(res, 502, 'Unable to save the module', requestId);
     }
     saved = data;
   } else {
+    if (quizSplit) row.quiz = quizSplit.quiz;
     if (row.status === 'active') row.status = 'draft'; // no video yet
     const { data, error } = await admin.from('training_modules')
       .insert({ ...row, facility_id: facilityId, created_by: auth.user.id }).select('*').single();
@@ -177,6 +193,7 @@ async function moduleSave(ctx) {
     const { error } = await admin.from('training_quiz_keys').upsert({
       module_id: saved.id, facility_id: facilityId, answers: quizSplit.answers, updated_at: new Date().toISOString(),
     });
+    if (isLockError(error)) return sendApiError(res, 409, LOCKED_MESSAGE, requestId);
     if (error) {
       logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error);
       return sendApiError(res, 502, 'Module saved, but the quiz answers could not be saved. Save again.', requestId);
@@ -206,11 +223,7 @@ async function mediaUploadUrl(ctx) {
   const { facilityId, moduleId, kind, fileName } = req.body;
   const found = await loadModule(admin, facilityId, moduleId);
   if (found.error) return sendApiError(res, found.status, found.error, requestId);
-  if (kind === 'video' && found.module.video_path) {
-    const { count } = await admin.from('training_records').select('id', { count: 'exact', head: true })
-      .eq('module_id', moduleId).not('completed_at', 'is', null);
-    if (count > 0) return sendApiError(res, 409, 'People have completed this version. Upload the new video to a new version.', requestId);
-  }
+  if (kind === 'video' && await contentLocked(admin, moduleId)) return sendApiError(res, 409, LOCKED_MESSAGE, requestId);
   const path = buildMediaPath(facilityId, moduleId, kind, fileName);
   const { data, error } = await admin.storage.from(BUCKET).createSignedUploadUrl(path);
   if (error || !data?.token) {
@@ -247,7 +260,13 @@ async function mediaConfirm(ctx) {
   if (kind === 'video' && Number.isInteger(req.body.durationSeconds) && req.body.durationSeconds > 0 && req.body.durationSeconds <= 36000) {
     update.duration_seconds = req.body.durationSeconds;
   }
+  // The database refuses a new video on a locked version, even if the
+  // upload was started before the first learner finished.
   const { data, error } = await admin.from('training_modules').update(update).eq('id', moduleId).select('*').single();
+  if (isLockError(error)) {
+    await admin.storage.from(BUCKET).remove([path]);
+    return sendApiError(res, 409, LOCKED_MESSAGE, requestId);
+  }
   if (error) {
     logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error);
     return sendApiError(res, 502, 'Unable to attach the file', requestId);
@@ -288,20 +307,28 @@ async function completeRecord(admin, record, module, extra) {
     .eq('id', record.id).is('completed_at', null).select('*').single();
   if (error || !data) return { error: error || new Error('record already completed') };
 
-  // Mirror the completion into the employee's existing Training tab.
-  const { data: emp } = await admin.from('employees').select('trainings').eq('id', record.employee_id).maybeSingle();
-  if (emp) {
-    const list = Array.isArray(emp.trainings) ? emp.trainings : [];
-    list.push({
+  // Mirror the completion into the employee's existing Training tab, as a
+  // single-statement append (no read-modify-write race between trainers).
+  // The certificate record above is the source of truth; a failure here
+  // only means the Employees list is missing a line.
+  const { error: appendError } = await admin.rpc('training_append_employee_training', {
+    p_employee: record.employee_id,
+    p_entry: {
       id: `trn-${code}`,
       title: `${module.title} (v${module.version_label})`,
       date: today(),
       trainer: data.signoff_name || 'ResinOps Training',
       notes: `Completed in ResinOps Training. Certificate ${code}.`,
-    });
-    await admin.from('employees').update({ trainings: list }).eq('id', record.employee_id);
-  }
+    },
+  });
+  if (appendError) logApiError({ route: ROUTE, facilityId: record.facility_id }, appendError);
   return { record: data };
+}
+
+/** No hands-on sign-off needed and everything else is done? Then it's complete. */
+function readyToSelfComplete(record, module) {
+  if (record.completed_at || module.requires_signoff || !record.video_completed_at) return false;
+  return !(module.quiz || []).length || !!record.quiz_passed_at;
 }
 
 async function signoff(ctx) {
@@ -460,15 +487,25 @@ async function progress(ctx) {
     duration: module.duration_seconds,
     secondsSinceLastReport: Number.isFinite(lastReport) ? (Date.now() - lastReport) / 1000 : 0,
   });
-  const update = { watched_seconds: watched };
-  if (!record.video_completed_at && isVideoComplete(watched, module.duration_seconds)) {
-    update.video_completed_at = new Date().toISOString();
+  // Guarded writes: only ever raise watched_seconds, only set the
+  // video-complete time once -- overlapping reports from two tabs can't
+  // move progress backwards.
+  if (watched > record.watched_seconds) {
+    const { error } = await admin.from('training_records').update({ watched_seconds: watched })
+      .eq('id', record.id).lt('watched_seconds', watched).is('completed_at', null);
+    if (error) return sendApiError(res, 502, 'Unable to save progress', requestId);
   }
-  const { data, error } = await admin.from('training_records').update(update).eq('id', record.id).select('*').single();
-  if (error) return sendApiError(res, 502, 'Unable to save progress', requestId);
+  if (!record.video_completed_at && isVideoComplete(watched, module.duration_seconds)) {
+    const { error } = await admin.from('training_records').update({ video_completed_at: new Date().toISOString() })
+      .eq('id', record.id).is('video_completed_at', null).is('completed_at', null);
+    if (error) return sendApiError(res, 502, 'Unable to save progress', requestId);
+  }
+  const { data, error } = await admin.from('training_records').select('*').eq('id', record.id).single();
+  if (error) return sendApiError(res, 502, 'Unable to load progress', requestId);
 
-  // No quiz and no sign-off needed: watching completes it.
-  if (data.video_completed_at && !(module.quiz || []).length && !module.requires_signoff && !data.completed_at) {
+  // Nothing left but completion (no sign-off needed): complete it. This
+  // also retries a completion that failed on an earlier request.
+  if (readyToSelfComplete(data, module)) {
     const done = await completeRecord(admin, data, module, {});
     if (!done.error) return res.status(200).json({ data: done.record });
   }
@@ -484,20 +521,40 @@ async function quiz(ctx) {
   const { record, module } = c;
   if (record.completed_at) return sendApiError(res, 409, 'This training is already complete', requestId);
   if (!record.video_completed_at) return sendApiError(res, 409, 'Finish the video before taking the quiz', requestId);
-  if (record.quiz_passed_at) return sendApiError(res, 409, 'You already passed this quiz', requestId);
+  if (record.quiz_passed_at) {
+    // Passed earlier but completion didn't go through: finish it now.
+    if (readyToSelfComplete(record, module)) {
+      const done = await completeRecord(admin, record, module, {});
+      if (done.error) return sendApiError(res, 502, 'You passed, but the training could not be marked complete. Try again.', requestId);
+      return res.status(200).json({ data: { record: done.record, passed: true, score: record.quiz_score, passMark: module.pass_mark } });
+    }
+    return sendApiError(res, 409, 'You already passed this quiz', requestId);
+  }
+  if (!(module.quiz || []).length) return sendApiError(res, 409, 'This module has no quiz', requestId);
+  if (!quizFullyAnswered(module.quiz, req.body.answers)) return sendApiError(res, 400, 'Answer every question before submitting', requestId);
 
-  const { data: key } = await admin.from('training_quiz_keys').select('answers').eq('module_id', module.id).maybeSingle();
-  const result = gradeQuiz(module.quiz, key?.answers || {}, req.body.answers);
+  // Never grade against a missing or partial key: a bad key must not let
+  // anyone pass.
+  const { data: key, error: keyError } = await admin.from('training_quiz_keys').select('answers').eq('module_id', module.id).maybeSingle();
+  if (keyError) return sendApiError(res, 502, 'Unable to load the quiz', requestId);
+  if (!quizKeyComplete(module.quiz, key?.answers)) {
+    logApiError({ requestId, route: ROUTE, facilityId: req.body.facilityId }, new Error(`quiz key incomplete for module ${module.id}`));
+    return sendApiError(res, 503, 'This quiz is not set up correctly. Ask a trainer to open the module and save the quiz again.', requestId);
+  }
+  const result = gradeQuiz(module.quiz, key.answers, req.body.answers);
   const passed = result.score >= module.pass_mark;
-  const update = { quiz_attempts: record.quiz_attempts + 1, quiz_score: result.score };
-  if (passed) update.quiz_passed_at = new Date().toISOString();
-  const { data, error } = await admin.from('training_records').update(update).eq('id', record.id).select('*').single();
+
+  // One atomic attempt: concurrent submissions serialize, and once a pass
+  // is recorded a later attempt is refused instead of overwriting it.
+  const { data, error } = await admin.rpc('training_record_quiz_attempt', { p_record: record.id, p_score: result.score, p_passed: passed });
+  if (error?.message?.includes('not open for a quiz attempt')) return sendApiError(res, 409, 'This quiz was already passed or the training is complete. Reload the page.', requestId);
   if (error) return sendApiError(res, 502, 'Unable to save the quiz result', requestId);
 
   let saved = data;
-  if (passed && !module.requires_signoff) {
+  if (passed && readyToSelfComplete(data, module)) {
     const done = await completeRecord(admin, data, module, {});
-    if (!done.error) saved = done.record;
+    if (done.error) return sendApiError(res, 502, 'You passed, but the training could not be marked complete. Submit again to retry.', requestId);
+    saved = done.record;
   }
   return res.status(200).json({ data: { record: saved, score: result.score, correct: result.correct, total: result.total, passed, missed: result.missed, passMark: module.pass_mark } });
 }

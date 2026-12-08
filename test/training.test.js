@@ -239,3 +239,38 @@ test('a certificate renders to a one-page landscape PDF', async () => {
   assert.equal(pdf.getNumberOfPages(), 1);
   assert.match(new TextDecoder('latin1').decode(new Uint8Array(bytes)), /TRN-ABCD-EFGH-JKMN/);
 });
+
+// ---- Review fixes ----
+
+test('a missing or partial answer key never lets anyone pass', async () => {
+  const { quizKeyComplete, quizFullyAnswered } = await import('../api/_training.js');
+  const { quiz, answers } = splitQuiz(editorQuiz);
+  assert.equal(quizKeyComplete(quiz, answers), true);
+  assert.equal(quizKeyComplete(quiz, {}), false);
+  assert.equal(quizKeyComplete(quiz, { q1: 1 }), false);
+  assert.equal(quizKeyComplete(quiz, { q1: 1, temp: 7 }), false, 'answer index out of range');
+  // Unanswered questions against an empty key used to compare undefined === undefined.
+  assert.equal(gradeQuiz(quiz, {}, {}).score, 0);
+  assert.equal(gradeQuiz(quiz, answers, {}).score, 0);
+  assert.equal(quizFullyAnswered(quiz, { q1: 1 }), false);
+  assert.equal(quizFullyAnswered(quiz, { q1: 1, temp: 0 }), true);
+});
+
+test('an unchanged quiz is recognised, so status-only saves are not content changes', async () => {
+  const { sameQuiz } = await import('../api/_training.js');
+  const a = splitQuiz(editorQuiz);
+  const b = splitQuiz(editorQuiz.map(q => ({ ...q })));
+  assert.equal(sameQuiz(a.quiz, a.answers, b.quiz, b.answers), true);
+  const c = splitQuiz(editorQuiz.map((q, i) => (i === 0 ? { ...q, answer: 2 } : q)));
+  assert.equal(sameQuiz(a.quiz, a.answers, c.quiz, c.answers), false, 'a changed answer is a change');
+  const d = splitQuiz(editorQuiz.map((q, i) => (i === 1 ? { ...q, prompt: 'Sealer setpoint (F)?' } : q)));
+  assert.equal(sameQuiz(a.quiz, a.answers, d.quiz, d.answers), false, 'a changed prompt is a change');
+});
+
+test('CSV export neutralises formulas in feedback', async () => {
+  const { csvCell } = await import('../src/lib/training.js');
+  assert.equal(csvCell('=HYPERLINK("http://x")'), `"'=HYPERLINK(""http://x"")"`);
+  for (const lead of ['+', '-', '@', '\t']) assert.ok(csvCell(`${lead}1`).startsWith(`"'`), lead);
+  assert.equal(csvCell('Lever is different'), '"Lever is different"');
+  assert.equal(csvCell(null), '""');
+});

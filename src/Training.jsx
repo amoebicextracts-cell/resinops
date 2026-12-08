@@ -21,7 +21,7 @@ import { supabase, isSupabaseEnabled, getCurrentFacility } from "./lib/supabase"
 import {
   STATUS_LABEL, STATUS_PILL, trainingStatus, fmtClock, watchPercent, dueState, signoffQueue,
   feedbackSummary, sortFeedback, blankQuestion, quizProblems, cleanQuestions,
-  certificateFacts, certificateFileName, drawCertificate,
+  certificateFacts, certificateFileName, drawCertificate, csvCell,
 } from "./lib/training";
 
 const PAGE = 1000;
@@ -201,6 +201,15 @@ function LearnModule({ ctx, moduleId, onBack }) {
       setRecord(rec);
     } catch (e) { setErr(e.message); } finally { sending.current = false; }
   }, [moduleId, record?.completed_at, setErr]);
+
+  // Everything done but not marked complete (a module with no sign-off
+  // whose completion failed earlier): a progress report retries it.
+  const needsRetry = !!(module && record && record.video_completed_at && !record.completed_at && !module.requires_signoff
+    && (!(module.quiz || []).length || record.quiz_passed_at));
+  useEffect(() => {
+    if (needsRetry) sendProgress(record.watched_seconds);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [needsRetry]);
 
   function onTime(t) {
     if (t - lastSent.current >= PROGRESS_EVERY_SECONDS) { lastSent.current = t; sendProgress(t); }
@@ -651,7 +660,7 @@ function FeedbackTab({ ctx }) {
   }
 
   function exportCsv() {
-    const esc = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const esc = csvCell;
     const rows = [["Module", "Version", "Time", "Author", "Rating", "Comment", "Status", "Resolution", "Date"]]
       .concat(list.map(f => { const m = mod(f.module_id); return [m?.code, m?.version_label, f.at_seconds != null ? fmtClock(f.at_seconds) : "", f.author_name, f.rating || "", f.comment || "", f.status, f.resolution_note || "", f.created_at?.slice(0, 10)]; }));
     const blob = new Blob([rows.map(r => r.map(esc).join(",")).join("\n")], { type: "text/csv" });

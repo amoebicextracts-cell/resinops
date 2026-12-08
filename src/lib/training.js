@@ -120,6 +120,14 @@ export function cleanQuestions(questions) {
   });
 }
 
+/** One CSV cell: quoted, and formula-leading text neutralised so a comment
+ *  like "=HYPERLINK(...)" opens as text in a spreadsheet (CSV injection). */
+export function csvCell(value) {
+  let s = String(value ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
 // ---- Certificates ------------------------------------------------------------
 
 export function certificateFileName(employeeName, moduleCode, code) {

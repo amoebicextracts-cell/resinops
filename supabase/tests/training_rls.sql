@@ -1,7 +1,7 @@
 begin;
 
 create extension if not exists pgtap with schema extensions;
-select plan(19);
+select plan(28);
 
 insert into auth.users (
   id, instance_id, aud, role, email, encrypted_password,
@@ -70,6 +70,46 @@ select lives_ok(
   'sign-offs can be recorded as e-signatures'
 );
 
+select is(
+  (select count(*) from public.audit_logs where table_name = 'training_quiz_keys'),
+  0::bigint, 'quiz answers are never copied into the (member-readable) audit log'
+);
+
+-- A draft module in facility A, for the visibility checks below.
+insert into public.training_modules (id, facility_id, code, title, status)
+values ('a9000000-0000-0000-0000-000000000003', 'c6000000-0000-0000-0000-000000000001', 'M99-DRAFT', 'Unreleased', 'draft');
+
+-- Content lock: once someone has finished the video, the video and quiz are fixed.
+insert into public.training_modules (id, facility_id, code, title, status, quiz, video_path, duration_seconds)
+values ('a9000000-0000-0000-0000-000000000004', 'c6000000-0000-0000-0000-000000000001', 'M50-LOCK', 'Locked', 'active', '[{"id":"q1","prompt":"x","options":["a","b"]}]', 'p/lock.mp4', 300);
+insert into public.training_quiz_keys (module_id, facility_id, answers)
+values ('a9000000-0000-0000-0000-000000000004', 'c6000000-0000-0000-0000-000000000001', '{"q1": 0}');
+insert into public.training_records (id, facility_id, module_id, employee_id, watched_seconds, video_completed_at)
+values ('aa000000-0000-0000-0000-000000000004', 'c6000000-0000-0000-0000-000000000001', 'a9000000-0000-0000-0000-000000000004', 'e6000000-0000-0000-0000-000000000002', 300, now());
+select throws_ok(
+  $$update public.training_modules set video_path = 'p/other.mp4' where id = 'a9000000-0000-0000-0000-000000000004'$$,
+  'P0001', null, 'a video cannot be replaced once someone has trained on the version'
+);
+select throws_ok(
+  $$update public.training_quiz_keys set answers = '{"q1": 1}' where module_id = 'a9000000-0000-0000-0000-000000000004'$$,
+  'P0001', null, 'quiz answers cannot change once someone has trained on the version'
+);
+select lives_ok(
+  $$update public.training_modules set status = 'retired', title = 'Locked (retired)' where id = 'a9000000-0000-0000-0000-000000000004'$$,
+  'a locked version can still be renamed or retired'
+);
+
+-- Quiz attempts are atomic and a pass can't be overwritten.
+select public.training_record_quiz_attempt('aa000000-0000-0000-0000-000000000004', 90, true);
+select throws_ok(
+  $$select public.training_record_quiz_attempt('aa000000-0000-0000-0000-000000000004', 40, false)$$,
+  'P0001', null, 'a later attempt cannot overwrite a recorded pass'
+);
+select is(
+  (select quiz_score from public.training_records where id = 'aa000000-0000-0000-0000-000000000004'),
+  90, 'the passing score is kept'
+);
+
 -- Completing a record locks it.
 update public.training_records set completed_at = now(), certificate_code = 'TRN-ABCD-EFGH-JKMN' where id = 'aa000000-0000-0000-0000-000000000001';
 select throws_ok(
@@ -82,7 +122,12 @@ select set_config('request.jwt.claim.role', 'authenticated', true);
 
 -- Learner (member) in facility A.
 select set_config('request.jwt.claim.sub', '36000000-0000-0000-0000-000000000003', true);
-select is((select count(*) from public.training_modules), 1::bigint, 'a learner sees only their facility''s modules');
+select is((select count(*) from public.training_modules where status <> 'draft'), 2::bigint, 'a learner sees their facility''s released modules');
+select is((select count(*) from public.training_modules where status = 'draft'), 0::bigint, 'a learner cannot read draft modules');
+select throws_ok(
+  $$select public.training_record_quiz_attempt('aa000000-0000-0000-0000-000000000004', 100, true)$$,
+  '42501', null, 'clients cannot record quiz attempts directly'
+);
 select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access', 'learn', 'a member is a learner');
 select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'employee_id', 'e6000000-0000-0000-0000-000000000001', 'training_me returns the caller''s linked employee');
 select throws_ok($$select * from public.training_quiz_keys$$, '42501', null, 'a learner cannot read the quiz answers');
@@ -96,6 +141,7 @@ select throws_ok(
 select set_config('request.jwt.claim.sub', '16000000-0000-0000-0000-000000000001', true);
 select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access', 'manage', 'an owner is a trainer');
 select is((select count(*) from public.training_review_links), 1::bigint, 'a trainer lists their facility''s review links');
+select is((select count(*) from public.training_modules where status = 'draft'), 1::bigint, 'a trainer can read draft modules');
 
 -- Manager with People & Labor switched off.
 select set_config('request.jwt.claim.sub', '46000000-0000-0000-0000-000000000004', true);

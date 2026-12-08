@@ -233,16 +233,154 @@ begin
   foreach t in array array['training_modules', 'training_quiz_keys', 'training_assignments', 'training_records', 'training_feedback', 'training_review_links'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('grant select, insert, update, delete on public.%I to service_role', t);
+  end loop;
+  -- Audit everything EXCEPT the answer key: audit_facility_change copies
+  -- whole rows into audit_logs, which facility members can read, so
+  -- auditing training_quiz_keys would publish the answers. Changes to a
+  -- quiz are still audited through training_modules.quiz (questions only).
+  foreach t in array array['training_modules', 'training_assignments', 'training_records', 'training_feedback', 'training_review_links'] loop
     execute format('drop trigger if exists audit_facility_change on public.%I', t);
     execute format('create trigger audit_facility_change after insert or update or delete on public.%I for each row execute function private.audit_facility_change()', t);
   end loop;
   -- Everything except the answer key is readable by members of the section.
-  foreach t in array array['training_modules', 'training_assignments', 'training_records', 'training_feedback'] loop
+  foreach t in array array['training_assignments', 'training_records', 'training_feedback'] loop
     execute format('grant select on public.%I to authenticated', t);
     execute format('drop policy if exists facility_isolation_select on public.%I', t);
     execute format('create policy facility_isolation_select on public.%I for select to authenticated using (private.can_view_facility(facility_id, %L))', t, t);
   end loop;
 end $$;
+
+-- Modules: drafts are for trainers only (unreleased content and quizzes).
+grant select on public.training_modules to authenticated;
+drop policy if exists facility_isolation_select on public.training_modules;
+create policy facility_isolation_select on public.training_modules for select to authenticated
+  using (
+    private.can_view_facility(facility_id, 'training_modules')
+    and (status <> 'draft' or private.member_scope_role(facility_id, 'training_modules') in ('owner', 'admin', 'manager'))
+  );
+
+-- Content lock: once anyone has finished the video or attempted the quiz,
+-- what they were trained on (video, quiz, pass mark, length, sign-off rule,
+-- code/version) is fixed; changes go into a new version. Enforced here so
+-- no API path (including an upload confirmed later) can get around it.
+-- Record updates that mark progress take a share lock on the module row,
+-- so a content change and a learner finishing can't interleave.
+create or replace function private.training_content_locked(p_module uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1 from public.training_records
+    where module_id = p_module and (video_completed_at is not null or quiz_attempts > 0 or completed_at is not null)
+  )
+$$;
+
+create or replace function private.training_modules_lock_content()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if (new.video_path, new.quiz, new.duration_seconds, new.pass_mark, new.requires_signoff, new.code, new.version_label)
+     is distinct from
+     (old.video_path, old.quiz, old.duration_seconds, old.pass_mark, old.requires_signoff, old.code, old.version_label)
+     and private.training_content_locked(old.id) then
+    raise exception 'training module % content is locked: people have already trained on it; save the change as a new version', old.id;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists training_modules_lock_content on public.training_modules;
+create trigger training_modules_lock_content before update on public.training_modules
+for each row execute function private.training_modules_lock_content();
+
+create or replace function private.training_quiz_keys_lock_content()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare m uuid := coalesce(new.module_id, old.module_id);
+begin
+  perform 1 from public.training_modules where id = m for update;
+  if private.training_content_locked(m) then
+    raise exception 'training module % content is locked: people have already trained on it; save the change as a new version', m;
+  end if;
+  return coalesce(new, old);
+end;
+$$;
+
+drop trigger if exists training_quiz_keys_lock_content on public.training_quiz_keys;
+create trigger training_quiz_keys_lock_content before insert or update or delete on public.training_quiz_keys
+for each row execute function private.training_quiz_keys_lock_content();
+
+create or replace function private.training_records_share_module()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if (new.video_completed_at is distinct from old.video_completed_at) or (new.quiz_attempts is distinct from old.quiz_attempts) then
+    perform 1 from public.training_modules where id = new.module_id for share;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists training_records_share_module on public.training_records;
+create trigger training_records_share_module before update on public.training_records
+for each row execute function private.training_records_share_module();
+
+-- One quiz attempt, atomically: concurrent attempts serialize on the row,
+-- and once passed, a later (failing) attempt can't overwrite the score.
+create or replace function public.training_record_quiz_attempt(p_record uuid, p_score integer, p_passed boolean)
+returns public.training_records
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare r public.training_records;
+begin
+  update public.training_records
+     set quiz_attempts = quiz_attempts + 1,
+         quiz_score = p_score,
+         quiz_passed_at = case when p_passed then now() else null end
+   where id = p_record and completed_at is null and quiz_passed_at is null and video_completed_at is not null
+  returning * into r;
+  if not found then
+    raise exception 'training record % is not open for a quiz attempt', p_record;
+  end if;
+  return r;
+end;
+$$;
+
+revoke all on function public.training_record_quiz_attempt(uuid, integer, boolean) from public, anon, authenticated;
+grant execute on function public.training_record_quiz_attempt(uuid, integer, boolean) to service_role;
+
+-- Append a completion to employees.trainings in one statement, so two
+-- trainers finishing different modules at once can't drop each other's
+-- entry (no read-modify-write of the array in the API).
+create or replace function public.training_append_employee_training(p_employee uuid, p_entry jsonb)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  update public.employees
+     set trainings = coalesce(trainings, '[]'::jsonb) || jsonb_build_array(p_entry)
+   where id = p_employee;
+end;
+$$;
+
+revoke all on function public.training_append_employee_training(uuid, jsonb) from public, anon, authenticated;
+grant execute on function public.training_append_employee_training(uuid, jsonb) to service_role;
 
 -- Review links: trainers only (the token hash is useless, but the list of
 -- who was invited is a trainer's business).

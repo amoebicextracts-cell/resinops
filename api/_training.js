@@ -66,17 +66,36 @@ export function joinQuiz(quiz, answers) {
   return (quiz || []).map(q => ({ ...q, answer: Number.isInteger(answers?.[q.id]) ? answers[q.id] : null }));
 }
 
-/** Grade submitted answers ({ questionId: optionIndex }) against the key. */
+/** True only if every question has a valid stored answer. Never grade otherwise. */
+export function quizKeyComplete(quiz, answers) {
+  return (quiz || []).every(q => Number.isInteger(answers?.[q.id]) && answers[q.id] >= 0 && answers[q.id] < (q.options || []).length);
+}
+
+/** Every question has a submitted option. */
+export function quizFullyAnswered(quiz, submitted) {
+  return (quiz || []).every(q => Number.isInteger(submitted?.[q.id]));
+}
+
+/** Grade submitted answers ({ questionId: optionIndex }) against the key.
+ *  A question counts only when both the key and the submission are real
+ *  option numbers that match -- a missing key or a skipped question is wrong. */
 export function gradeQuiz(quiz, answers, submitted) {
   const total = (quiz || []).length;
   if (!total) return { total: 0, correct: 0, score: 100, missed: [] };
   let correct = 0;
   const missed = [];
   for (const q of quiz) {
-    if (submitted?.[q.id] === answers?.[q.id]) correct++;
+    const key = answers?.[q.id], given = submitted?.[q.id];
+    if (Number.isInteger(key) && Number.isInteger(given) && given === key) correct++;
     else missed.push(q.id);
   }
   return { total, correct, score: Math.round((correct / total) * 100), missed };
+}
+
+/** Same questions and same answers? (Used to tell a status-only save from a quiz change.) */
+export function sameQuiz(oldQuiz, oldAnswers, newQuiz, newAnswers) {
+  const norm = (quiz, ans) => JSON.stringify((quiz || []).map(q => [q.id, q.prompt, q.options, ans?.[q.id] ?? null]));
+  return norm(oldQuiz, oldAnswers) === norm(newQuiz, newAnswers);
 }
 
 // ---- Watch progress ------------------------------------------------------
