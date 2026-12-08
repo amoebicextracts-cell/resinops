@@ -1,7 +1,7 @@
 begin;
 
 create extension if not exists pgtap with schema extensions;
-select plan(15);
+select plan(24);
 
 insert into auth.users (
   id, instance_id, aud, role, email, encrypted_password,
@@ -60,6 +60,73 @@ select throws_ok(
   'a version cannot attach to another facility''s document'
 );
 
+-- ---- Drafts and signed approval (facility B's document, current v1.0) ----
+
+insert into public.controlled_document_versions (id, facility_id, document_id, version_label, changelog, status, intended_status, file_name, storage_path)
+values ('b8000000-0000-0000-0000-000000000011', 'd5000000-0000-0000-0000-000000000002', 'f5000000-0000-0000-0000-000000000002', '1.1', 'Draft for review.', 'pending', 'draft', 'd11.pdf', 'p/11');
+select public.confirm_controlled_document_draft('b8000000-0000-0000-0000-000000000011', 10, repeat('1', 64));
+select results_eq(
+  $$select version_label, status from public.controlled_document_versions
+    where document_id = 'f5000000-0000-0000-0000-000000000002' order by version_label$$,
+  $$values ('1.0', 'current'), ('1.1', 'draft')$$,
+  'confirming a draft upload makes it a draft and leaves the current version in force'
+);
+
+insert into public.controlled_document_versions (id, facility_id, document_id, version_label, changelog, status, intended_status, file_name, storage_path)
+values ('b8000000-0000-0000-0000-000000000012', 'd5000000-0000-0000-0000-000000000002', 'f5000000-0000-0000-0000-000000000002', '1.2', 'Second draft.', 'pending', 'draft', 'd12.pdf', 'p/12');
+select throws_ok(
+  $$select public.promote_controlled_document_version('b8000000-0000-0000-0000-000000000012', 1, repeat('2', 64))$$,
+  'P0001', null,
+  'a version uploaded as a draft cannot be promoted straight to current'
+);
+select public.confirm_controlled_document_draft('b8000000-0000-0000-0000-000000000012', 12, repeat('2', 64));
+select results_eq(
+  $$select version_label, status from public.controlled_document_versions
+    where document_id = 'f5000000-0000-0000-0000-000000000002' order by version_label$$,
+  $$values ('1.0', 'current'), ('1.1', 'superseded'), ('1.2', 'draft')$$,
+  'a newer draft supersedes the draft under review'
+);
+
+insert into public.controlled_document_versions (id, facility_id, document_id, version_label, changelog, status, intended_status, file_name, storage_path)
+values ('b8000000-0000-0000-0000-000000000013', 'd5000000-0000-0000-0000-000000000002', 'f5000000-0000-0000-0000-000000000002', '0.9', 'Too low.', 'pending', 'draft', 'd09.pdf', 'p/13');
+select throws_ok(
+  $$select public.confirm_controlled_document_draft('b8000000-0000-0000-0000-000000000013', 1, repeat('3', 64))$$,
+  'P0001', null,
+  'a draft must be numbered above the current version'
+);
+
+-- Signatures as api/sign-document.js would record them.
+insert into public.signature_records (id, facility_id, signed_by, document_type, document_id, document_label, sha256, storage_path)
+values
+  ('5a000000-0000-0000-0000-000000000001', 'd5000000-0000-0000-0000-000000000002', '25000000-0000-0000-0000-000000000002', 'controlled_document',
+   'b8000000-0000-0000-0000-000000000012', 'Approve B-RECORD v1.2 - file sha256 ' || repeat('9', 64), repeat('e', 64), 's/1'),
+  ('5a000000-0000-0000-0000-000000000002', 'd5000000-0000-0000-0000-000000000002', '25000000-0000-0000-0000-000000000002', 'controlled_document',
+   'b8000000-0000-0000-0000-000000000012', 'Approve B-RECORD v1.2 - file sha256 ' || repeat('2', 64), repeat('f', 64), 's/2');
+
+select throws_ok(
+  $$select public.approve_controlled_document_draft('b8000000-0000-0000-0000-000000000012', '25000000-0000-0000-0000-000000000002', '5a000000-0000-0000-0000-000000000001', null)$$,
+  'P0001', null,
+  'a signature that quotes a different file hash cannot approve the draft'
+);
+select throws_ok(
+  $$select public.approve_controlled_document_draft('b8000000-0000-0000-0000-000000000012', '15000000-0000-0000-0000-000000000001', '5a000000-0000-0000-0000-000000000002', null)$$,
+  'P0001', null,
+  'only the person who signed can approve with that signature'
+);
+
+select public.approve_controlled_document_draft('b8000000-0000-0000-0000-000000000012', '25000000-0000-0000-0000-000000000002', '5a000000-0000-0000-0000-000000000002', '2026-12-15');
+select results_eq(
+  $$select version_label, status, approved_by, effective_date from public.controlled_document_versions
+    where document_id = 'f5000000-0000-0000-0000-000000000002' and status in ('current', 'draft') order by version_label$$,
+  $$values ('1.2', 'current', '25000000-0000-0000-0000-000000000002'::uuid, '2026-12-15'::date)$$,
+  'approving a draft makes it current, with approver and effective date, and leaves no draft behind'
+);
+select is(
+  (select status from public.controlled_document_versions where id = 'b8000000-0000-0000-0000-000000000003'),
+  'superseded',
+  'approval supersedes the previously current version'
+);
+
 set local role authenticated;
 select set_config('request.jwt.claim.role', 'authenticated', true);
 select set_config('request.jwt.claim.sub', '15000000-0000-0000-0000-000000000001', true);
@@ -85,6 +152,12 @@ select throws_ok(
   $$select public.promote_controlled_document_version('a8000000-0000-0000-0000-000000000001', 1, repeat('b', 64))$$,
   '42501', null,
   'clients cannot call the promotion function'
+);
+
+select throws_ok(
+  $$select public.confirm_controlled_document_draft('a8000000-0000-0000-0000-000000000001', 1, repeat('b', 64))$$,
+  '42501', null,
+  'clients cannot call the draft confirmation function'
 );
 
 select results_eq(
