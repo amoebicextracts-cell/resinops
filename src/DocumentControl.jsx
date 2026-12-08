@@ -133,6 +133,9 @@ export default function DocumentControl() {
     return () => { active = false; };
   }, []);
 
+  // An open Approve form belongs to one document; drop it whenever the selection changes.
+  useEffect(() => { setApproveForm(null); setSigning(null); }, [selectedId]);
+
   const groups = useMemo(() => groupDocuments(documents, versions, { search, category, showRetired }), [documents, versions, search, category, showRetired]);
   const selected = documents.find(d => d.id === selectedId) || null;
   const selectedVersions = selected ? visibleVersions(versions, selected.id) : [];
@@ -261,7 +264,7 @@ export default function DocumentControl() {
             <div key={g.category} style={{ marginBottom: 14 }}>
               <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: ".05em", color: "var(--text-3)", fontWeight: 600, margin: "4px 0 6px" }}>{g.label} · {g.docs.length}</div>
               {g.docs.map(d => (
-                <button key={d.id} onClick={() => { setSelectedId(d.id); setVersionForm(null); setApproveForm(null); setErr(""); }}
+                <button key={d.id} onClick={() => { setSelectedId(d.id); setVersionForm(null); setErr(""); }}
                   style={{ display: "block", width: "100%", textAlign: "left", padding: "8px 10px", marginBottom: 4, borderRadius: 6, cursor: "pointer",
                     border: "1px solid " + (d.id === selectedId ? "var(--accent-2)" : "var(--border-2)"), background: d.id === selectedId ? "var(--surface-2)" : "transparent", color: "var(--text)" }}>
                   <div style={{ fontWeight: 600, fontSize: 13 }}>{d.title}{d.status === "retired" && <span style={{ fontSize: 10, color: "var(--text-3)" }}> · retired</span>}</div>
