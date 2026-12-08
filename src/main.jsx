@@ -5,6 +5,8 @@ import AuthScreen from './AuthScreen.jsx'
 import { auth } from './lib/db.js'
 import { isSupabaseEnabled, passwordRecoveryFromInitialUrl, inviteFromInitialUrl, setCurrentFacility, setCurrentFacilityRole, setCurrentFacilityScopeRoles, supabase } from './lib/supabase.js'
 import { isPasswordRecoveryEvent } from './lib/auth.js'
+import ReviewPage from './ReviewPage.jsx'
+import { reviewTokenFromPath } from './lib/training.js'
 
 // A SIGNED_IN event fires as soon as the password verifies, at aal1 --
 // before any TOTP step-up. If the account has a verified MFA factor
@@ -116,8 +118,11 @@ function Root() {
   return <App />;
 }
 
+// Training review links (/review/<token>) need no login.
+const reviewToken = reviewTokenFromPath(window.location.pathname)
+
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
-    <Root />
+    {reviewToken ? <ReviewPage token={reviewToken} /> : <Root />}
   </React.StrictMode>,
 )

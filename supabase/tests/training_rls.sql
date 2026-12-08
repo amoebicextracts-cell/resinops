@@ -1,0 +1,109 @@
+begin;
+
+create extension if not exists pgtap with schema extensions;
+select plan(19);
+
+insert into auth.users (
+  id, instance_id, aud, role, email, encrypted_password,
+  email_confirmed_at, raw_app_meta_data, raw_user_meta_data, created_at, updated_at
+) values
+  ('16000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'tr-owner-a@resinops.test', '', now(), '{}', '{}', now(), now()),
+  ('26000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'tr-owner-b@resinops.test', '', now(), '{}', '{}', now(), now()),
+  ('36000000-0000-0000-0000-000000000003', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'tr-member-a@resinops.test', '', now(), '{}', '{}', now(), now()),
+  ('46000000-0000-0000-0000-000000000004', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'tr-scoped-a@resinops.test', '', now(), '{}', '{}', now(), now());
+
+insert into public.facilities (id, facility_name, created_by) values
+  ('c6000000-0000-0000-0000-000000000001', 'TR Facility A', '16000000-0000-0000-0000-000000000001'),
+  ('d6000000-0000-0000-0000-000000000002', 'TR Facility B', '26000000-0000-0000-0000-000000000002');
+
+insert into public.facility_members (facility_id, user_id, role, accepted_at) values
+  ('c6000000-0000-0000-0000-000000000001', '16000000-0000-0000-0000-000000000001', 'owner', now()),
+  ('c6000000-0000-0000-0000-000000000001', '36000000-0000-0000-0000-000000000003', 'member', now()),
+  ('d6000000-0000-0000-0000-000000000002', '26000000-0000-0000-0000-000000000002', 'owner', now());
+-- A manager whose People & Labor section is switched off.
+insert into public.facility_members (facility_id, user_id, role, scope_roles, accepted_at)
+values ('c6000000-0000-0000-0000-000000000001', '46000000-0000-0000-0000-000000000004', 'manager', '{"people_labor": "none"}', now());
+
+insert into public.employees (id, facility_id, name, user_id) values
+  ('e6000000-0000-0000-0000-000000000001', 'c6000000-0000-0000-0000-000000000001', 'Member A', '36000000-0000-0000-0000-000000000003'),
+  ('e6000000-0000-0000-0000-000000000002', 'c6000000-0000-0000-0000-000000000001', 'Unlinked A', null),
+  ('f6000000-0000-0000-0000-000000000003', 'd6000000-0000-0000-0000-000000000002', 'Staff B', null);
+
+select ok(not has_table_privilege('authenticated', 'public.training_quiz_keys', 'SELECT'), 'clients have no access to quiz answers');
+select ok(not has_table_privilege('authenticated', 'public.training_records', 'UPDATE'), 'clients cannot write training records');
+select ok(has_table_privilege('service_role', 'public.training_records', 'UPDATE'), 'the service-role API can write training records');
+
+-- Seeded as the API would (service role / owner).
+insert into public.training_modules (id, facility_id, code, title, status, quiz, video_path, duration_seconds) values
+  ('a9000000-0000-0000-0000-000000000001', 'c6000000-0000-0000-0000-000000000001', 'M12-VAPECAP', 'Capping', 'active', '[{"id":"q1","prompt":"x","options":["a","b"]}]', 'p/v.mp4', 600),
+  ('b9000000-0000-0000-0000-000000000002', 'd6000000-0000-0000-0000-000000000002', 'B-MOD', 'B module', 'active', '[]', 'p/b.mp4', 300);
+insert into public.training_quiz_keys (module_id, facility_id, answers)
+values ('a9000000-0000-0000-0000-000000000001', 'c6000000-0000-0000-0000-000000000001', '{"q1": 1}');
+insert into public.training_records (id, facility_id, module_id, employee_id, user_id, watched_seconds)
+values ('aa000000-0000-0000-0000-000000000001', 'c6000000-0000-0000-0000-000000000001', 'a9000000-0000-0000-0000-000000000001', 'e6000000-0000-0000-0000-000000000001', '36000000-0000-0000-0000-000000000003', 120);
+insert into public.training_review_links (facility_id, module_id, token_hash, label, expires_at)
+values ('c6000000-0000-0000-0000-000000000001', 'a9000000-0000-0000-0000-000000000001', repeat('a', 64), 'Luke', now() + interval '14 days');
+insert into public.training_feedback (facility_id, module_id, author_name, at_seconds, rating)
+values ('c6000000-0000-0000-0000-000000000001', 'a9000000-0000-0000-0000-000000000001', 'Member A', 75, 'confusing');
+
+select throws_ok(
+  $$insert into public.training_records (facility_id, module_id, employee_id)
+    values ('d6000000-0000-0000-0000-000000000002', 'a9000000-0000-0000-0000-000000000001', 'f6000000-0000-0000-0000-000000000003')$$,
+  'P0001', null, 'a record cannot use another facility''s module'
+);
+select throws_ok(
+  $$insert into public.training_assignments (facility_id, module_id, employee_id)
+    values ('c6000000-0000-0000-0000-000000000001', 'a9000000-0000-0000-0000-000000000001', 'f6000000-0000-0000-0000-000000000003')$$,
+  'P0001', null, 'a module cannot be assigned to another facility''s employee'
+);
+select throws_ok(
+  $$update public.training_records set certificate_code = 'TRN-1' where id = 'aa000000-0000-0000-0000-000000000001'$$,
+  '23514', null, 'certificate codes must match the TRN-XXXX-XXXX-XXXX format'
+);
+select throws_ok(
+  $$insert into public.training_feedback (facility_id, module_id, author_name) values ('c6000000-0000-0000-0000-000000000001', 'a9000000-0000-0000-0000-000000000001', 'Empty')$$,
+  '23514', null, 'feedback needs a comment or a rating'
+);
+select lives_ok(
+  $$insert into public.signature_records (facility_id, signed_by, document_type, document_id, document_label, sha256, storage_path)
+    values ('c6000000-0000-0000-0000-000000000001', '16000000-0000-0000-0000-000000000001', 'training_signoff', 'aa000000-0000-0000-0000-000000000001', 'Hands-on sign-off', repeat('c', 64), 's/x')$$,
+  'sign-offs can be recorded as e-signatures'
+);
+
+-- Completing a record locks it.
+update public.training_records set completed_at = now(), certificate_code = 'TRN-ABCD-EFGH-JKMN' where id = 'aa000000-0000-0000-0000-000000000001';
+select throws_ok(
+  $$update public.training_records set quiz_score = 100 where id = 'aa000000-0000-0000-0000-000000000001'$$,
+  'P0001', null, 'a completed training record cannot be changed'
+);
+
+set local role authenticated;
+select set_config('request.jwt.claim.role', 'authenticated', true);
+
+-- Learner (member) in facility A.
+select set_config('request.jwt.claim.sub', '36000000-0000-0000-0000-000000000003', true);
+select is((select count(*) from public.training_modules), 1::bigint, 'a learner sees only their facility''s modules');
+select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access', 'learn', 'a member is a learner');
+select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'employee_id', 'e6000000-0000-0000-0000-000000000001', 'training_me returns the caller''s linked employee');
+select throws_ok($$select * from public.training_quiz_keys$$, '42501', null, 'a learner cannot read the quiz answers');
+select is((select count(*) from public.training_review_links), 0::bigint, 'a learner cannot list review links');
+select throws_ok(
+  $$insert into public.training_feedback (facility_id, module_id, author_name, rating) values ('c6000000-0000-0000-0000-000000000001', 'a9000000-0000-0000-0000-000000000001', 'forged', 'clear')$$,
+  '42501', null, 'clients cannot write feedback directly'
+);
+
+-- Owner A: trainer.
+select set_config('request.jwt.claim.sub', '16000000-0000-0000-0000-000000000001', true);
+select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access', 'manage', 'an owner is a trainer');
+select is((select count(*) from public.training_review_links), 1::bigint, 'a trainer lists their facility''s review links');
+
+-- Manager with People & Labor switched off.
+select set_config('request.jwt.claim.sub', '46000000-0000-0000-0000-000000000004', true);
+select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access', 'none', 'a People & Labor override of none blocks Training');
+
+-- Owner B sees nothing of facility A.
+select set_config('request.jwt.claim.sub', '26000000-0000-0000-0000-000000000002', true);
+select is((select count(*) from public.training_records), 0::bigint, 'another facility cannot see training records');
+
+select * from finish();
+rollback;

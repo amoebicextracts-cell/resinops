@@ -254,6 +254,15 @@ export const MODULES = [
     tier: "commercial",
   },
   {
+    id: "training",
+    label: "Training",
+    icon: "🎓",
+    available: true,
+    description: "SOP video training: watch, quiz, hands-on sign-off, feedback and completion certificates",
+    isScheduler: true,
+    tier: "commercial",
+  },
+  {
     id: "labor-setup",
     label: "Labor Setup",
     icon: "⚙️",

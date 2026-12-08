@@ -1,0 +1,641 @@
+// ============================================================
+// Training — modules, video, progress, quizzes, sign-off, feedback
+// api/training.js — Vercel serverless function
+//
+// One function, many actions (keeps the function count down). Every write
+// to the training_* tables happens here with the service role, after the
+// caller is checked with public.training_me() (asked AS the caller, so
+// section-scoped permissions apply exactly as RLS applies them):
+//
+//   'manage' (owner / admin / manager in People & Labor) -- trainers
+//     module-save, module-quiz, media-upload-url, media-confirm, assign,
+//     signoff, feedback-resolve, review-link-create, review-link-revoke
+//   'learn' (any other member who can see the section) and trainers
+//     video-url, progress, quiz, feedback
+//     (progress and quiz need the caller's login linked to an employee)
+//
+// Reviewer links (no login): the browser sends the raw token; only its
+// SHA-256 is stored. 'review-open' returns the module and a short-lived
+// video URL; 'feedback' with a token records a comment under the name the
+// reviewer types. Rate-limited by IP.
+//
+// Quiz answers live in training_quiz_keys, which clients cannot read at
+// all. Grading happens here; the response says which questions were
+// missed, never what the right answers are.
+// ============================================================
+
+import { createClient } from '@supabase/supabase-js';
+import { authenticateRequest, requireFacilityMember } from './_auth.js';
+import { applyCors, checkRateLimit, isOriginAllowed } from './_request-security.js';
+import { initializeApiRequest, logApiError, sendApiError } from './_observability.js';
+import {
+  buildMediaPath,
+  checkSignoffSignature,
+  createCertificateCode,
+  createReviewToken,
+  gradeQuiz,
+  hashToken,
+  isVideoComplete,
+  joinQuiz,
+  nextWatchedSeconds,
+  splitQuiz,
+  validateAssign,
+  validateFeedback,
+  validateFeedbackResolve,
+  validateMediaUpload,
+  validateModuleAction,
+  validateModuleSave,
+  validateProgress,
+  validateQuizSubmit,
+  validateReviewLinkCreate,
+  validateReviewLinkRevoke,
+  validateSignoff,
+  validateTokenOnly,
+} from './_training.js';
+
+const BUCKET = 'training-media';
+const ROUTE = 'training';
+const VIDEO_URL_SECONDS = 4 * 60 * 60;
+const REVIEW_VIDEO_URL_SECONDS = 2 * 60 * 60;
+
+function getServiceRoleClient() {
+  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !serviceRoleKey) return null;
+  return createClient(url, serviceRoleKey, { auth: { persistSession: false, autoRefreshToken: false } });
+}
+
+function clientIp(req) {
+  const fwd = String(req.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.socket?.remoteAddress || 'unknown';
+}
+
+const today = () => new Date().toISOString().slice(0, 10);
+
+// ---- caller ------------------------------------------------------------------
+
+async function whoAmI(auth, facilityId) {
+  const authz = await requireFacilityMember(auth, facilityId);
+  if (authz.error) return authz;
+  const { data, error } = await auth.supabase.rpc('training_me', { p_facility: facilityId });
+  if (error || !data) return { error: 'Unable to verify training access', status: 503 };
+  if (data.access === 'none') return { error: 'Training access denied', status: 403 };
+  return { access: data.access, employeeId: data.employee_id || null, employeeName: data.employee_name || null };
+}
+
+async function requireManage(ctx) {
+  const me = await whoAmI(ctx.auth, ctx.req.body.facilityId);
+  if (me.error) return me;
+  if (me.access !== 'manage') return { error: 'Trainer access required (owner, admin or manager)', status: 403 };
+  return me;
+}
+
+async function loadModule(admin, facilityId, moduleId) {
+  const { data, error } = await admin.from('training_modules').select('*').eq('id', moduleId).maybeSingle();
+  if (error) return { error: 'Unable to look up the module', status: 502 };
+  if (!data || data.facility_id !== facilityId) return { error: 'Module not found', status: 404 };
+  return { module: data };
+}
+
+async function signedMediaUrls(admin, module, seconds) {
+  const out = { videoUrl: null, captionsUrl: null };
+  if (module.video_path) {
+    const { data } = await admin.storage.from(BUCKET).createSignedUrl(module.video_path, seconds);
+    out.videoUrl = data?.signedUrl || null;
+  }
+  if (module.captions_path) {
+    const { data } = await admin.storage.from(BUCKET).createSignedUrl(module.captions_path, seconds);
+    out.captionsUrl = data?.signedUrl || null;
+  }
+  return out;
+}
+
+// ---- trainer actions ---------------------------------------------------------
+
+async function moduleSave(ctx) {
+  const { req, res, admin, auth, requestId } = ctx;
+  const err = validateModuleSave(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await requireManage(ctx);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const { facilityId, moduleId, module: m } = req.body;
+
+  const row = {
+    code: m.code.trim(),
+    title: m.title.trim(),
+    description: m.description?.trim() || null,
+    version_label: m.versionLabel.trim(),
+    document_id: m.documentId || null,
+    document_version_label: m.documentVersionLabel?.trim() || null,
+  };
+  if (m.status !== undefined) row.status = m.status;
+  if (m.durationSeconds !== undefined) row.duration_seconds = m.durationSeconds;
+  if (m.passMark !== undefined) row.pass_mark = m.passMark;
+  if (m.requiresSignoff !== undefined) row.requires_signoff = m.requiresSignoff;
+  let quizSplit = null;
+  if (m.questions !== undefined) {
+    quizSplit = splitQuiz(m.questions);
+    row.quiz = quizSplit.quiz;
+  }
+
+  let saved;
+  if (moduleId) {
+    const found = await loadModule(admin, facilityId, moduleId);
+    if (found.error) return sendApiError(res, found.status, found.error, requestId);
+    const old = found.module;
+    // Once anyone has completed this version, what they were trained on
+    // is fixed: content changes need a new version (a new module row).
+    const contentChanged = row.version_label !== old.version_label || row.code !== old.code || quizSplit !== null
+      || (row.duration_seconds !== undefined && row.duration_seconds !== old.duration_seconds)
+      || (row.pass_mark !== undefined && row.pass_mark !== old.pass_mark);
+    if (contentChanged) {
+      const { count } = await admin.from('training_records').select('id', { count: 'exact', head: true })
+        .eq('module_id', moduleId).not('completed_at', 'is', null);
+      if (count > 0) return sendApiError(res, 409, 'People have completed this version. Save the change as a new version instead.', requestId);
+    }
+    if (row.status === 'active' && !(old.video_path)) return sendApiError(res, 409, 'Upload the video before making the module active.', requestId);
+    const { data, error } = await admin.from('training_modules').update(row).eq('id', moduleId).select('*').single();
+    if (error?.code === '23505') return sendApiError(res, 409, `Version ${row.version_label} of ${row.code} already exists.`, requestId);
+    if (error) {
+      logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error);
+      return sendApiError(res, 502, 'Unable to save the module', requestId);
+    }
+    saved = data;
+  } else {
+    if (row.status === 'active') row.status = 'draft'; // no video yet
+    const { data, error } = await admin.from('training_modules')
+      .insert({ ...row, facility_id: facilityId, created_by: auth.user.id }).select('*').single();
+    if (error?.code === '23505') return sendApiError(res, 409, `Version ${row.version_label} of ${row.code} already exists.`, requestId);
+    if (error) {
+      logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error);
+      return sendApiError(res, 502, 'Unable to create the module', requestId);
+    }
+    saved = data;
+  }
+
+  if (quizSplit) {
+    const { error } = await admin.from('training_quiz_keys').upsert({
+      module_id: saved.id, facility_id: facilityId, answers: quizSplit.answers, updated_at: new Date().toISOString(),
+    });
+    if (error) {
+      logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error);
+      return sendApiError(res, 502, 'Module saved, but the quiz answers could not be saved. Save again.', requestId);
+    }
+  }
+  return res.status(200).json({ data: saved });
+}
+
+async function moduleQuiz(ctx) {
+  const { req, res, admin, requestId } = ctx;
+  const err = validateModuleAction(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await requireManage(ctx);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const found = await loadModule(admin, req.body.facilityId, req.body.moduleId);
+  if (found.error) return sendApiError(res, found.status, found.error, requestId);
+  const { data: key } = await admin.from('training_quiz_keys').select('answers').eq('module_id', req.body.moduleId).maybeSingle();
+  return res.status(200).json({ data: { questions: joinQuiz(found.module.quiz, key?.answers) } });
+}
+
+async function mediaUploadUrl(ctx) {
+  const { req, res, admin, auth, requestId } = ctx;
+  const err = validateMediaUpload(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await requireManage(ctx);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const { facilityId, moduleId, kind, fileName } = req.body;
+  const found = await loadModule(admin, facilityId, moduleId);
+  if (found.error) return sendApiError(res, found.status, found.error, requestId);
+  if (kind === 'video' && found.module.video_path) {
+    const { count } = await admin.from('training_records').select('id', { count: 'exact', head: true })
+      .eq('module_id', moduleId).not('completed_at', 'is', null);
+    if (count > 0) return sendApiError(res, 409, 'People have completed this version. Upload the new video to a new version.', requestId);
+  }
+  const path = buildMediaPath(facilityId, moduleId, kind, fileName);
+  const { data, error } = await admin.storage.from(BUCKET).createSignedUploadUrl(path);
+  if (error || !data?.token) {
+    logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error || new Error('no upload token'));
+    return sendApiError(res, 502, 'Unable to create an upload URL', requestId);
+  }
+  return res.status(200).json({ data: { path, token: data.token } });
+}
+
+async function mediaConfirm(ctx) {
+  const { req, res, admin, auth, requestId } = ctx;
+  const err = validateModuleAction(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await requireManage(ctx);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const { facilityId, moduleId, kind, path } = req.body;
+  if (!['video', 'captions'].includes(kind)) return sendApiError(res, 400, 'kind must be video or captions', requestId);
+  const prefix = `${facilityId}/${moduleId}/${kind}-`;
+  if (typeof path !== 'string' || !path.startsWith(prefix) || path.includes('..')) return sendApiError(res, 400, 'Invalid upload path', requestId);
+  const found = await loadModule(admin, facilityId, moduleId);
+  if (found.error) return sendApiError(res, found.status, found.error, requestId);
+
+  // Videos are too large to hash inside a function; confirm the object
+  // exists and record its stored size from Storage metadata instead.
+  const dir = path.slice(0, path.lastIndexOf('/'));
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const { data: listing, error: listError } = await admin.storage.from(BUCKET).list(dir, { search: name, limit: 5 });
+  const object = (listing || []).find(o => o.name === name);
+  if (listError || !object) return sendApiError(res, 409, 'Upload not found in storage. Try uploading again.', requestId);
+
+  const update = kind === 'video'
+    ? { video_path: path, video_size: object.metadata?.size ?? null, video_sha256: null }
+    : { captions_path: path };
+  if (kind === 'video' && Number.isInteger(req.body.durationSeconds) && req.body.durationSeconds > 0 && req.body.durationSeconds <= 36000) {
+    update.duration_seconds = req.body.durationSeconds;
+  }
+  const { data, error } = await admin.from('training_modules').update(update).eq('id', moduleId).select('*').single();
+  if (error) {
+    logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error);
+    return sendApiError(res, 502, 'Unable to attach the file', requestId);
+  }
+  // Remove the file this one replaced, if any.
+  const replaced = kind === 'video' ? found.module.video_path : found.module.captions_path;
+  if (replaced && replaced !== path) await admin.storage.from(BUCKET).remove([replaced]);
+  return res.status(200).json({ data });
+}
+
+async function assign(ctx) {
+  const { req, res, admin, auth, requestId } = ctx;
+  const err = validateAssign(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await requireManage(ctx);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const { facilityId, moduleId, employeeIds, dueDate, remove } = req.body;
+  const found = await loadModule(admin, facilityId, moduleId);
+  if (found.error) return sendApiError(res, found.status, found.error, requestId);
+  if (remove) {
+    const { error } = await admin.from('training_assignments').delete().eq('module_id', moduleId).in('employee_id', employeeIds);
+    if (error) return sendApiError(res, 502, 'Unable to remove the assignments', requestId);
+    return res.status(200).json({ data: { removed: employeeIds.length } });
+  }
+  const rows = employeeIds.map(id => ({ facility_id: facilityId, module_id: moduleId, employee_id: id, due_date: dueDate || null, assigned_by: auth.user.id }));
+  const { data, error } = await admin.from('training_assignments').upsert(rows, { onConflict: 'module_id,employee_id' }).select('*');
+  if (error) {
+    logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error);
+    return sendApiError(res, error.message?.includes('does not belong') ? 400 : 502, 'Unable to assign the module', requestId);
+  }
+  return res.status(200).json({ data });
+}
+
+async function completeRecord(admin, record, module, extra) {
+  const code = createCertificateCode();
+  const { data, error } = await admin.from('training_records')
+    .update({ ...extra, completed_at: new Date().toISOString(), certificate_code: code })
+    .eq('id', record.id).is('completed_at', null).select('*').single();
+  if (error || !data) return { error: error || new Error('record already completed') };
+
+  // Mirror the completion into the employee's existing Training tab.
+  const { data: emp } = await admin.from('employees').select('trainings').eq('id', record.employee_id).maybeSingle();
+  if (emp) {
+    const list = Array.isArray(emp.trainings) ? emp.trainings : [];
+    list.push({
+      id: `trn-${code}`,
+      title: `${module.title} (v${module.version_label})`,
+      date: today(),
+      trainer: data.signoff_name || 'ResinOps Training',
+      notes: `Completed in ResinOps Training. Certificate ${code}.`,
+    });
+    await admin.from('employees').update({ trainings: list }).eq('id', record.employee_id);
+  }
+  return { record: data };
+}
+
+async function signoff(ctx) {
+  const { req, res, admin, auth, requestId } = ctx;
+  const err = validateSignoff(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await requireManage(ctx);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const { facilityId, recordId, signatureId, notes } = req.body;
+
+  const { data: record, error } = await admin.from('training_records').select('*').eq('id', recordId).maybeSingle();
+  if (error) return sendApiError(res, 502, 'Unable to look up the record', requestId);
+  if (!record || record.facility_id !== facilityId) return sendApiError(res, 404, 'Training record not found', requestId);
+  if (record.completed_at) return sendApiError(res, 409, 'This training is already complete', requestId);
+  const found = await loadModule(admin, facilityId, record.module_id);
+  if (found.error) return sendApiError(res, found.status, found.error, requestId);
+  const module = found.module;
+  if (!record.video_completed_at) return sendApiError(res, 409, 'The video has not been watched yet', requestId);
+  if ((module.quiz || []).length && !record.quiz_passed_at) return sendApiError(res, 409, 'The quiz has not been passed yet', requestId);
+  // Nobody signs off their own training.
+  if (record.user_id === auth.user.id || (me.employeeId && me.employeeId === record.employee_id)) {
+    return sendApiError(res, 403, 'You cannot sign off your own training. Ask another trainer.', requestId);
+  }
+
+  const { data: sig } = await admin.from('signature_records')
+    .select('id, facility_id, signed_by, document_type, document_id, signed_at').eq('id', signatureId).maybeSingle();
+  const sigProblem = checkSignoffSignature(sig, { facilityId, recordId, userId: auth.user.id });
+  if (sigProblem) return sendApiError(res, 403, sigProblem, requestId);
+
+  const done = await completeRecord(admin, record, module, {
+    signoff_by: auth.user.id,
+    signoff_name: me.employeeName || auth.user.email,
+    signoff_at: new Date().toISOString(),
+    signoff_signature_id: signatureId,
+    signoff_notes: notes?.trim() || null,
+  });
+  if (done.error) {
+    logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, done.error);
+    return sendApiError(res, 502, 'Unable to record the sign-off', requestId);
+  }
+  return res.status(200).json({ data: done.record });
+}
+
+async function feedbackResolve(ctx) {
+  const { req, res, admin, auth, requestId } = ctx;
+  const err = validateFeedbackResolve(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await requireManage(ctx);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const { facilityId, feedbackId, status, note } = req.body;
+  const open = status === 'open';
+  const { data, error } = await admin.from('training_feedback')
+    .update({
+      status,
+      resolved_by: open ? null : auth.user.id,
+      resolved_at: open ? null : new Date().toISOString(),
+      resolution_note: note?.trim() || null,
+    })
+    .eq('id', feedbackId).eq('facility_id', facilityId).select('*').maybeSingle();
+  if (error) return sendApiError(res, 502, 'Unable to update the feedback', requestId);
+  if (!data) return sendApiError(res, 404, 'Feedback not found', requestId);
+  return res.status(200).json({ data });
+}
+
+async function reviewLinkCreate(ctx) {
+  const { req, res, admin, auth, requestId } = ctx;
+  const err = validateReviewLinkCreate(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await requireManage(ctx);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const { facilityId, moduleId, label, days } = req.body;
+  const found = await loadModule(admin, facilityId, moduleId);
+  if (found.error) return sendApiError(res, found.status, found.error, requestId);
+  const token = createReviewToken();
+  const { data, error } = await admin.from('training_review_links').insert({
+    facility_id: facilityId, module_id: moduleId, token_hash: hashToken(token), label: label.trim(),
+    created_by: auth.user.id, expires_at: new Date(Date.now() + days * 86400_000).toISOString(),
+  }).select('id, label, expires_at, created_at').single();
+  if (error) {
+    logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error);
+    return sendApiError(res, 502, 'Unable to create the link', requestId);
+  }
+  // The raw token is returned exactly once; it is not stored.
+  return res.status(200).json({ data: { ...data, token } });
+}
+
+async function reviewLinkRevoke(ctx) {
+  const { req, res, admin, requestId } = ctx;
+  const err = validateReviewLinkRevoke(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await requireManage(ctx);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const { data, error } = await admin.from('training_review_links')
+    .update({ revoked_at: new Date().toISOString() })
+    .eq('id', req.body.linkId).eq('facility_id', req.body.facilityId).is('revoked_at', null).select('id').maybeSingle();
+  if (error) return sendApiError(res, 502, 'Unable to revoke the link', requestId);
+  if (!data) return sendApiError(res, 404, 'Link not found or already revoked', requestId);
+  return res.status(200).json({ data });
+}
+
+// ---- learner actions -------------------------------------------------------
+
+async function videoUrl(ctx) {
+  const { req, res, admin, requestId } = ctx;
+  const err = validateModuleAction(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await whoAmI(ctx.auth, req.body.facilityId);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const found = await loadModule(admin, req.body.facilityId, req.body.moduleId);
+  if (found.error) return sendApiError(res, found.status, found.error, requestId);
+  if (found.module.status !== 'active' && me.access !== 'manage') return sendApiError(res, 404, 'Module not found', requestId);
+  return res.status(200).json({ data: await signedMediaUrls(admin, found.module, VIDEO_URL_SECONDS) });
+}
+
+async function loadOrCreateRecord(admin, facilityId, module, employeeId, userId) {
+  const { data: existing } = await admin.from('training_records').select('*')
+    .eq('module_id', module.id).eq('employee_id', employeeId).maybeSingle();
+  if (existing) return { record: existing };
+  const { data, error } = await admin.from('training_records')
+    .insert({ facility_id: facilityId, module_id: module.id, employee_id: employeeId, user_id: userId })
+    .select('*').single();
+  if (error?.code === '23505') {
+    const { data: again } = await admin.from('training_records').select('*')
+      .eq('module_id', module.id).eq('employee_id', employeeId).maybeSingle();
+    return again ? { record: again } : { error };
+  }
+  return error ? { error } : { record: data };
+}
+
+async function learnerContext(ctx) {
+  const { req, admin } = ctx;
+  const me = await whoAmI(ctx.auth, req.body.facilityId);
+  if (me.error) return me;
+  if (!me.employeeId) return { error: 'Your login is not linked to an employee record yet. Ask an admin to link it in Employees.', status: 409 };
+  const found = await loadModule(admin, req.body.facilityId, req.body.moduleId);
+  if (found.error) return found;
+  if (found.module.status !== 'active') return { error: 'This module is not active', status: 409 };
+  const rec = await loadOrCreateRecord(admin, req.body.facilityId, found.module, me.employeeId, ctx.auth.user.id);
+  if (rec.error) return { error: 'Unable to load your training record', status: 502 };
+  return { me, module: found.module, record: rec.record };
+}
+
+async function progress(ctx) {
+  const { req, res, admin, requestId } = ctx;
+  const err = validateProgress(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const c = await learnerContext(ctx);
+  if (c.error) return sendApiError(res, c.status, c.error, requestId);
+  const { record, module } = c;
+  if (record.completed_at) return res.status(200).json({ data: record });
+
+  const lastReport = Date.parse(record.updated_at || record.created_at);
+  const watched = nextWatchedSeconds({
+    previous: record.watched_seconds,
+    reported: req.body.position,
+    duration: module.duration_seconds,
+    secondsSinceLastReport: Number.isFinite(lastReport) ? (Date.now() - lastReport) / 1000 : 0,
+  });
+  const update = { watched_seconds: watched };
+  if (!record.video_completed_at && isVideoComplete(watched, module.duration_seconds)) {
+    update.video_completed_at = new Date().toISOString();
+  }
+  const { data, error } = await admin.from('training_records').update(update).eq('id', record.id).select('*').single();
+  if (error) return sendApiError(res, 502, 'Unable to save progress', requestId);
+
+  // No quiz and no sign-off needed: watching completes it.
+  if (data.video_completed_at && !(module.quiz || []).length && !module.requires_signoff && !data.completed_at) {
+    const done = await completeRecord(admin, data, module, {});
+    if (!done.error) return res.status(200).json({ data: done.record });
+  }
+  return res.status(200).json({ data });
+}
+
+async function quiz(ctx) {
+  const { req, res, admin, requestId } = ctx;
+  const err = validateQuizSubmit(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const c = await learnerContext(ctx);
+  if (c.error) return sendApiError(res, c.status, c.error, requestId);
+  const { record, module } = c;
+  if (record.completed_at) return sendApiError(res, 409, 'This training is already complete', requestId);
+  if (!record.video_completed_at) return sendApiError(res, 409, 'Finish the video before taking the quiz', requestId);
+  if (record.quiz_passed_at) return sendApiError(res, 409, 'You already passed this quiz', requestId);
+
+  const { data: key } = await admin.from('training_quiz_keys').select('answers').eq('module_id', module.id).maybeSingle();
+  const result = gradeQuiz(module.quiz, key?.answers || {}, req.body.answers);
+  const passed = result.score >= module.pass_mark;
+  const update = { quiz_attempts: record.quiz_attempts + 1, quiz_score: result.score };
+  if (passed) update.quiz_passed_at = new Date().toISOString();
+  const { data, error } = await admin.from('training_records').update(update).eq('id', record.id).select('*').single();
+  if (error) return sendApiError(res, 502, 'Unable to save the quiz result', requestId);
+
+  let saved = data;
+  if (passed && !module.requires_signoff) {
+    const done = await completeRecord(admin, data, module, {});
+    if (!done.error) saved = done.record;
+  }
+  return res.status(200).json({ data: { record: saved, score: result.score, correct: result.correct, total: result.total, passed, missed: result.missed, passMark: module.pass_mark } });
+}
+
+async function feedback(ctx) {
+  const { req, res, admin, requestId } = ctx;
+  const err = validateFeedback(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await whoAmI(ctx.auth, req.body.facilityId);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const found = await loadModule(admin, req.body.facilityId, req.body.moduleId);
+  if (found.error) return sendApiError(res, found.status, found.error, requestId);
+  const { data, error } = await admin.from('training_feedback').insert({
+    facility_id: req.body.facilityId,
+    module_id: found.module.id,
+    user_id: ctx.auth.user.id,
+    author_name: (me.employeeName || ctx.auth.user.email || 'Staff').slice(0, 120),
+    at_seconds: req.body.atSeconds ?? null,
+    rating: req.body.rating || null,
+    comment: req.body.comment?.trim() || null,
+  }).select('*').single();
+  if (error) {
+    logApiError({ requestId, route: ROUTE, userId: ctx.auth.user.id, facilityId: req.body.facilityId }, error);
+    return sendApiError(res, 502, 'Unable to save the feedback', requestId);
+  }
+  return res.status(200).json({ data });
+}
+
+// ---- reviewer-link actions (no login) -------------------------------------
+
+async function loadReviewLink(admin, token) {
+  const { data } = await admin.from('training_review_links')
+    .select('id, facility_id, module_id, label, expires_at, revoked_at').eq('token_hash', hashToken(token)).maybeSingle();
+  if (!data || data.revoked_at || Date.parse(data.expires_at) < Date.now()) return null;
+  return data;
+}
+
+async function reviewOpen({ req, res, admin, requestId }) {
+  const err = validateTokenOnly(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const link = await loadReviewLink(admin, req.body.token);
+  if (!link) return sendApiError(res, 404, 'This review link is invalid or has expired.', requestId);
+  const found = await loadModule(admin, link.facility_id, link.module_id);
+  if (found.error) return sendApiError(res, 404, 'This review link is invalid or has expired.', requestId);
+  const m = found.module;
+  const { data: fac } = await admin.from('facilities').select('facility_name').eq('id', link.facility_id).maybeSingle();
+  return res.status(200).json({
+    data: {
+      facilityName: fac?.facility_name || '',
+      linkLabel: link.label,
+      expiresAt: link.expires_at,
+      module: { title: m.title, code: m.code, versionLabel: m.version_label, description: m.description, durationSeconds: m.duration_seconds, status: m.status },
+      ...(await signedMediaUrls(admin, m, REVIEW_VIDEO_URL_SECONDS)),
+    },
+  });
+}
+
+async function reviewFeedback({ req, res, admin, requestId }) {
+  const err = validateFeedback(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const link = await loadReviewLink(admin, req.body.token);
+  if (!link) return sendApiError(res, 404, 'This review link is invalid or has expired.', requestId);
+  const { data, error } = await admin.from('training_feedback').insert({
+    facility_id: link.facility_id,
+    module_id: link.module_id,
+    review_link_id: link.id,
+    author_name: `${req.body.authorName.trim()} (review link)`.slice(0, 120),
+    at_seconds: req.body.atSeconds ?? null,
+    rating: req.body.rating || null,
+    comment: req.body.comment?.trim() || null,
+  }).select('id, created_at').single();
+  if (error) {
+    logApiError({ requestId, route: ROUTE, facilityId: link.facility_id }, error);
+    return sendApiError(res, 502, 'Unable to save the feedback', requestId);
+  }
+  return res.status(200).json({ data });
+}
+
+// ---- dispatch ----------------------------------------------------------------
+
+const AUTH_ACTIONS = {
+  'module-save': { run: moduleSave, limit: 120 },
+  'module-quiz': { run: moduleQuiz, limit: 240 },
+  'media-upload-url': { run: mediaUploadUrl, limit: 60 },
+  'media-confirm': { run: mediaConfirm, limit: 60 },
+  assign: { run: assign, limit: 120 },
+  signoff: { run: signoff, limit: 120 },
+  'feedback-resolve': { run: feedbackResolve, limit: 600 },
+  'review-link-create': { run: reviewLinkCreate, limit: 60 },
+  'review-link-revoke': { run: reviewLinkRevoke, limit: 60 },
+  'video-url': { run: videoUrl, limit: 240 },
+  progress: { run: progress, limit: 2000 },
+  quiz: { run: quiz, limit: 60 },
+  feedback: { run: feedback, limit: 300 },
+};
+
+const TOKEN_ACTIONS = {
+  'review-open': { run: reviewOpen, limit: 60 },
+  feedback: { run: reviewFeedback, limit: 60 },
+};
+
+export default async function handler(req, res) {
+  const requestId = initializeApiRequest(req, res);
+  applyCors(req, res);
+  if (!isOriginAllowed(req.headers?.origin)) return res.status(403).json({ error: 'Origin not allowed' });
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST, OPTIONS');
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  const actionName = req.body?.action;
+  const viaToken = typeof req.body?.token === 'string' && TOKEN_ACTIONS[actionName];
+  const action = viaToken ? TOKEN_ACTIONS[actionName] : AUTH_ACTIONS[actionName];
+  if (!action) return sendApiError(res, 400, 'Unknown action', requestId);
+
+  let auth = null;
+  let rateKey;
+  if (viaToken) {
+    rateKey = `${ROUTE}:${actionName}:ip:${clientIp(req)}`;
+  } else {
+    auth = await authenticateRequest(req);
+    if (auth.error) return sendApiError(res, auth.status, auth.error, requestId);
+    rateKey = `${ROUTE}:${actionName}:${auth.user.id}`;
+  }
+  const limited = checkRateLimit(rateKey, { limit: action.limit, windowMs: 60 * 60_000 });
+  if (!limited.allowed) {
+    res.setHeader('Retry-After', String(limited.retryAfterSeconds));
+    return sendApiError(res, 429, 'Too many requests. Try again later.', requestId);
+  }
+
+  const admin = getServiceRoleClient();
+  if (!admin) return sendApiError(res, 503, 'Training is not configured', requestId);
+
+  try {
+    return await action.run({ req, res, auth, admin, requestId });
+  } catch (error) {
+    logApiError({ requestId, route: ROUTE, userId: auth?.user?.id, facilityId: req.body?.facilityId }, error);
+    return sendApiError(res, 500, 'Training request failed', requestId);
+  }
+}

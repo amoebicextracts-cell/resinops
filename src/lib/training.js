@@ -1,0 +1,177 @@
+// ============================================================
+// Training helpers (pure, unit-tested in test/training.test.js)
+// ============================================================
+
+export const STATUS_LABEL = {
+  not_started: 'Not started',
+  watching: 'Watching',
+  quiz: 'Quiz to take',
+  awaiting_signoff: 'Awaiting hands-on sign-off',
+  complete: 'Complete',
+};
+
+export const STATUS_PILL = {
+  not_started: 'tr-pill-grey',
+  watching: 'tr-pill-amber',
+  quiz: 'tr-pill-amber',
+  awaiting_signoff: 'tr-pill-blue',
+  complete: 'tr-pill-green',
+};
+
+/** Where an employee is in a module. */
+export function trainingStatus(record, module) {
+  if (!record) return 'not_started';
+  if (record.completed_at) return 'complete';
+  if (!record.video_completed_at) return record.watched_seconds > 0 ? 'watching' : 'not_started';
+  const hasQuiz = (module?.quiz || []).length > 0;
+  if (hasQuiz && !record.quiz_passed_at) return 'quiz';
+  return 'awaiting_signoff';
+}
+
+/** 75 -> "1:15", 3725 -> "1:02:05". */
+export function fmtClock(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  const mm = h ? String(m).padStart(2, '0') : String(m);
+  return (h ? `${h}:` : '') + `${mm}:${String(r).padStart(2, '0')}`;
+}
+
+export function watchPercent(record, module) {
+  const d = module?.duration_seconds;
+  if (!d) return 0;
+  return Math.min(100, Math.round(((record?.watched_seconds || 0) / d) * 100));
+}
+
+/** 'overdue' | 'due_soon' | null for an incomplete assignment. */
+export function dueState(assignment, record, today = new Date().toISOString().slice(0, 10)) {
+  if (!assignment?.due_date || record?.completed_at) return null;
+  if (assignment.due_date < today) return 'overdue';
+  const soon = new Date(Date.parse(today) + 7 * 86400_000).toISOString().slice(0, 10);
+  return assignment.due_date <= soon ? 'due_soon' : null;
+}
+
+/** Records that need a trainer: video (and quiz, if any) done, not yet signed. */
+export function signoffQueue(records, modules) {
+  const byId = new Map((modules || []).map(m => [m.id, m]));
+  return (records || []).filter(r => {
+    const m = byId.get(r.module_id);
+    return m && m.requires_signoff && trainingStatus(r, m) === 'awaiting_signoff';
+  });
+}
+
+/** Open feedback count and "confusing" count per module. */
+export function feedbackSummary(feedback) {
+  const out = {};
+  for (const f of feedback || []) {
+    const s = (out[f.module_id] ||= { open: 0, confusing: 0, clear: 0, total: 0 });
+    s.total++;
+    if (f.status === 'open') s.open++;
+    if (f.rating === 'confusing') s.confusing++;
+    if (f.rating === 'clear') s.clear++;
+  }
+  return out;
+}
+
+/** Feedback sorted for review: open first, then by module time, then newest. */
+export function sortFeedback(list) {
+  const rank = { open: 0, resolved: 1, wont_fix: 1 };
+  return [...(list || [])].sort((a, b) =>
+    (rank[a.status] ?? 2) - (rank[b.status] ?? 2)
+    || (a.at_seconds ?? 1e9) - (b.at_seconds ?? 1e9)
+    || String(b.created_at).localeCompare(String(a.created_at)));
+}
+
+/** "/review/<43-char token>" -> token, else null. */
+export function reviewTokenFromPath(pathname) {
+  const m = /^\/review\/([A-Za-z0-9_-]{43})\/?$/.exec(String(pathname || ''));
+  return m ? m[1] : null;
+}
+
+/** Editor quiz model: blank question. */
+export function blankQuestion() {
+  return { prompt: '', options: ['', ''], answer: null };
+}
+
+/** Client-side check before saving a quiz (the API re-checks). */
+export function quizProblems(questions) {
+  const problems = [];
+  (questions || []).forEach((q, i) => {
+    const n = i + 1;
+    if (!q.prompt?.trim()) problems.push(`Question ${n}: enter the question.`);
+    const opts = (q.options || []).filter(o => o?.trim());
+    if (opts.length < 2) problems.push(`Question ${n}: needs at least 2 options.`);
+    if (!Number.isInteger(q.answer) || !q.options?.[q.answer]?.trim()) problems.push(`Question ${n}: mark the correct option.`);
+  });
+  return problems;
+}
+
+/** Drop empty options and remap the answer index accordingly. */
+export function cleanQuestions(questions) {
+  return (questions || []).map(q => {
+    const kept = [];
+    let answer = null;
+    (q.options || []).forEach((o, i) => {
+      if (o?.trim()) {
+        if (i === q.answer) answer = kept.length;
+        kept.push(o.trim());
+      }
+    });
+    return { ...(q.id ? { id: q.id } : {}), prompt: (q.prompt || '').trim(), options: kept, answer };
+  });
+}
+
+// ---- Certificates ------------------------------------------------------------
+
+export function certificateFileName(employeeName, moduleCode, code) {
+  const safe = s => String(s || '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  return `Training-Certificate_${safe(employeeName)}_${safe(moduleCode)}_${safe(code)}.pdf`;
+}
+
+const fmtLong = iso => (iso ? new Date(iso).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }) : '-');
+
+/** The facts printed on one certificate. */
+export function certificateFacts({ record, module, employee, document }) {
+  return {
+    employee: employee?.name || 'Employee',
+    title: module.title,
+    code: module.code,
+    version: module.version_label,
+    procedure: document ? `${document.doc_key}${module.document_version_label ? ` v${module.document_version_label}` : ''} - ${document.title}` : null,
+    completed: fmtLong(record.completed_at),
+    watched: fmtLong(record.video_completed_at),
+    quiz: (module.quiz || []).length ? `${record.quiz_score}% (pass mark ${module.pass_mark}%, ${record.quiz_attempts} attempt${record.quiz_attempts === 1 ? '' : 's'})` : 'No quiz for this module',
+    signoff: record.signoff_at ? `${record.signoff_name || 'Trainer'} on ${fmtLong(record.signoff_at)} (password-verified e-signature)` : 'Not required for this module',
+    certificateCode: record.certificate_code,
+  };
+}
+
+/** Draw one certificate on the current page of a landscape jsPDF document. */
+export function drawCertificate(pdf, facts, facilityName) {
+  const W = pdf.internal.pageSize.getWidth(), H = pdf.internal.pageSize.getHeight();
+  pdf.setDrawColor(74, 124, 89); pdf.setLineWidth(1.2); pdf.rect(10, 10, W - 20, H - 20);
+  pdf.setLineWidth(0.3); pdf.rect(13, 13, W - 26, H - 26);
+  const center = (text, y, size, style = 'normal') => { pdf.setFont('helvetica', style); pdf.setFontSize(size); pdf.text(text, W / 2, y, { align: 'center' }); };
+  center(facilityName || '', 30, 13, 'bold');
+  center('Certificate of Training Completion', 46, 24, 'bold');
+  center('This certifies that', 60, 11);
+  center(facts.employee, 74, 22, 'bold');
+  center('has completed the training module', 86, 11);
+  center(pdf.splitTextToSize(`${facts.title} (${facts.code} v${facts.version})`, W - 60), 98, 15, 'bold');
+  let y = 116;
+  const row = (label, value) => {
+    pdf.setFont('helvetica', 'bold'); pdf.setFontSize(10); pdf.text(label, 40, y);
+    pdf.setFont('helvetica', 'normal');
+    const lines = pdf.splitTextToSize(String(value), W - 120);
+    pdf.text(lines, 95, y);
+    y += 6 * Math.max(1, lines.length);
+  };
+  if (facts.procedure) row('Procedure (SOP):', facts.procedure);
+  row('Completed:', facts.completed);
+  row('Video watched:', facts.watched);
+  row('Quiz:', facts.quiz);
+  row('Hands-on sign-off:', facts.signoff);
+  pdf.setFont('helvetica', 'bold'); pdf.setFontSize(11);
+  pdf.text(`Certificate ${facts.certificateCode}`, W / 2, H - 30, { align: 'center' });
+  pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8);
+  pdf.text('Issued by ResinOps Training. To verify, search this certificate code in ResinOps > Training > Records.', W / 2, H - 23, { align: 'center' });
+}

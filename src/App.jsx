@@ -64,6 +64,7 @@ import CloneScheduler from "./CloneScheduler.jsx";
 import PhenoHunt from "./PhenoHunt.jsx";
 import StrainDatabase from "./StrainDatabase.jsx";
 import Employees from "./Employees.jsx";
+import Training from "./Training.jsx";
 import CultivationInputs from "./CultivationInputs.jsx";
 import SprayLog from "./SprayLog.jsx";
 import MetrcHub from "./MetrcHub.jsx";
@@ -1504,6 +1505,7 @@ export default function ResinOps() {
             {activeModule === "risk-register" ? <RiskRegister /> : null}
             {activeModule === "bcp-builder" ? <BCPBuilder /> : null}
             {activeModule === "employees" ? <Employees /> : null}
+            {activeModule === "training" ? <Training /> : null}
             {activeModule === "batch-dashboard" ? <BatchDashboard /> : null}
             {activeModule === "dashboard" ? <Dashboard key={"dash-"+dashboardVersion} onNavigate={switchModule} /> : null}
             {activeModule === "data-manager" ? <DataManager isPlatformAdmin={isPlatformAdmin} /> : null}

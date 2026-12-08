@@ -1,0 +1,773 @@
+// ============================================================
+// Training — People & Labor module
+//
+// Learners: watch assigned/active modules, leave feedback pinned to a
+// moment in the video, take the quiz. Trainers (owner/admin/manager):
+// build modules (video, captions, quiz, linked SOP version), assign them,
+// share review links, sign off hands-on demos with an e-signature, work
+// the feedback queue, and export completion certificates (PDF, e.g. for
+// upload to the payroll/HR system).
+//
+// Reads go straight to Supabase (RLS); every write goes through
+// api/training.js.
+// ============================================================
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import jsPDF from "jspdf";
+import TrainingPlayer, { TRAINING_CSS } from "./TrainingPlayer.jsx";
+import SignToConfirmModal from "./SignToConfirmModal.jsx";
+import { authenticatedApiFetch, formatApiError } from "./lib/api";
+import { supabase, isSupabaseEnabled, getCurrentFacility } from "./lib/supabase";
+import {
+  STATUS_LABEL, STATUS_PILL, trainingStatus, fmtClock, watchPercent, dueState, signoffQueue,
+  feedbackSummary, sortFeedback, blankQuestion, quizProblems, cleanQuestions,
+  certificateFacts, certificateFileName, drawCertificate,
+} from "./lib/training";
+
+const PAGE = 1000;
+const PROGRESS_EVERY_SECONDS = 10;
+
+async function listAll(table, columns = "*") {
+  const rows = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase.from(table).select(columns)
+      .eq("facility_id", getCurrentFacility()).order("created_at", { ascending: false }).order("id")
+      .range(from, from + PAGE - 1);
+    if (error) throw error;
+    rows.push(...(data || []));
+    if (!data || data.length < PAGE) return rows;
+  }
+}
+
+async function api(body, fallback) {
+  const res = await authenticatedApiFetch("/api/training", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ facilityId: getCurrentFacility(), ...body }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(formatApiError(res, data, fallback));
+  return data.data;
+}
+
+const fmtDate = s => (s ? new Date(s).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "—");
+
+function videoDuration(file) {
+  return new Promise(resolve => {
+    const v = document.createElement("video");
+    const url = URL.createObjectURL(file);
+    v.preload = "metadata";
+    v.onloadedmetadata = () => { const d = Math.round(v.duration); URL.revokeObjectURL(url); resolve(Number.isFinite(d) && d > 0 ? d : null); };
+    v.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+    v.src = url;
+  });
+}
+
+function downloadPdf(pdf, name) {
+  pdf.save(name);
+}
+
+export default function Training() {
+  const [me, setMe] = useState(null);
+  const [data, setData] = useState({ modules: [], records: [], assignments: [], feedback: [], links: [], employees: [], documents: [] });
+  const [facilityName, setFacilityName] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+  const [tab, setTab] = useState("mine");
+  const [openModuleId, setOpenModuleId] = useState(null);
+
+  const reload = useCallback(async () => {
+    const fac = getCurrentFacility();
+    const { data: who, error } = await supabase.rpc("training_me", { p_facility: fac });
+    if (error) throw error;
+    setMe(who);
+    const manage = who?.access === "manage";
+    const [modules, records, assignments, feedback, employees, documents, links, facility] = await Promise.all([
+      listAll("training_modules"),
+      listAll("training_records"),
+      listAll("training_assignments"),
+      listAll("training_feedback"),
+      listAll("employees", "id, name, status, user_id, created_at"),
+      manage ? listAll("controlled_documents", "id, doc_key, title, status, created_at").catch(() => []) : Promise.resolve([]),
+      manage ? listAll("training_review_links", "id, module_id, label, expires_at, revoked_at, created_at") : Promise.resolve([]),
+      supabase.from("facilities").select("facility_name").eq("id", fac).maybeSingle(),
+    ]);
+    setFacilityName(facility?.data?.facility_name || "");
+    setData({ modules, records, assignments, feedback, links, employees, documents });
+  }, []);
+
+  useEffect(() => {
+    if (!isSupabaseEnabled) { setLoading(false); return; }
+    let active = true;
+    reload().catch(e => active && setErr(e.message || "Could not load training.")).finally(() => active && setLoading(false));
+    return () => { active = false; };
+  }, [reload]);
+
+  if (!isSupabaseEnabled) return <div className="tr-wrap">Training needs your ResinOps cloud account. Sign in to a facility to use it.</div>;
+  if (loading) return <div className="tr-wrap" style={{ color: "var(--text-3)" }}>Loading training…</div>;
+  if (me?.access === "none") return <div className="tr-wrap">You don't have access to Training at this facility.</div>;
+
+  const manage = me?.access === "manage";
+  const queue = signoffQueue(data.records, data.modules);
+  const openFeedback = data.feedback.filter(f => f.status === "open").length;
+  const tabs = [["mine", "🎓 My training"]];
+  if (manage) tabs.push(["modules", "🎬 Modules"], ["signoffs", `✍ Sign-offs${queue.length ? ` (${queue.length})` : ""}`], ["feedback", `💬 Feedback${openFeedback ? ` (${openFeedback})` : ""}`], ["records", "📜 Records & certificates"]);
+
+  const ctx = { me, manage, data, reload, setErr, facilityName };
+
+  return (
+    <div className="tr-wrap">
+      <style>{TRAINING_CSS}</style>
+      <div style={{ marginBottom: 14 }}>
+        <div style={{ fontSize: 20, fontWeight: 700 }}>Training</div>
+        <div style={{ fontSize: 12, color: "var(--text-3)" }}>Video modules tied to your SOPs: watch, quiz, hands-on sign-off, certificate.</div>
+      </div>
+      <div className="tr-tabs">
+        {tabs.map(([v, l]) => <button key={v} className={"tr-tab" + (tab === v ? " active" : "")} onClick={() => { setTab(v); setOpenModuleId(null); setErr(""); }}>{l}</button>)}
+      </div>
+      {err && <div style={{ fontSize: 12, color: "var(--danger)", marginBottom: 10 }}>{err}</div>}
+      {tab === "mine" && (openModuleId
+        ? <LearnModule ctx={ctx} moduleId={openModuleId} onBack={() => setOpenModuleId(null)} />
+        : <MyTraining ctx={ctx} onOpen={setOpenModuleId} />)}
+      {tab === "modules" && manage && <ModulesTab ctx={ctx} />}
+      {tab === "signoffs" && manage && <SignoffsTab ctx={ctx} queue={queue} />}
+      {tab === "feedback" && manage && <FeedbackTab ctx={ctx} />}
+      {tab === "records" && manage && <RecordsTab ctx={ctx} />}
+    </div>
+  );
+}
+
+// ---- Learner -----------------------------------------------------------------
+
+function MyTraining({ ctx, onOpen }) {
+  const { me, data } = ctx;
+  if (!me?.employee_id) {
+    return <div className="tr-card">Your login isn't linked to an employee record yet, so training can't be recorded for you. Ask an admin to link it in <b>Employees → Login Access</b>.</div>;
+  }
+  const assigned = new Map(data.assignments.filter(a => a.employee_id === me.employee_id).map(a => [a.module_id, a]));
+  const recordFor = id => data.records.find(r => r.module_id === id && r.employee_id === me.employee_id);
+  const active = data.modules.filter(m => m.status === "active" || recordFor(m.id));
+  const sorted = [...active].sort((a, b) => (assigned.has(b.id) - assigned.has(a.id)) || a.title.localeCompare(b.title));
+  if (!sorted.length) return <div className="tr-card" style={{ color: "var(--text-3)" }}>No training modules yet.</div>;
+  return (
+    <div>
+      {sorted.map(m => {
+        const rec = recordFor(m.id);
+        const st = trainingStatus(rec, m);
+        const a = assigned.get(m.id);
+        const due = dueState(a, rec);
+        return (
+          <div key={m.id} className="tr-card" style={{ display: "flex", gap: 14, alignItems: "center", flexWrap: "wrap" }}>
+            <div style={{ flex: 1, minWidth: 220 }}>
+              <div style={{ fontWeight: 600 }}>{m.title} <span style={{ fontSize: 11, color: "var(--text-3)" }}>{m.code} v{m.version_label}</span></div>
+              <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 2 }}>
+                {m.duration_seconds ? fmtClock(m.duration_seconds) + " video" : "video"}{(m.quiz || []).length ? ` · ${m.quiz.length}-question quiz` : ""}{m.requires_signoff ? " · hands-on sign-off" : ""}
+                {a ? ` · assigned${a.due_date ? ", due " + fmtDate(a.due_date) : ""}` : ""}
+              </div>
+              {st !== "complete" && rec && <div className="tr-bar" style={{ marginTop: 6, maxWidth: 260 }}><div style={{ width: watchPercent(rec, m) + "%" }} /></div>}
+            </div>
+            <span className={"tr-pill " + STATUS_PILL[st]}>{STATUS_LABEL[st]}</span>
+            {due && <span className={"tr-pill " + (due === "overdue" ? "tr-pill-red" : "tr-pill-amber")}>{due === "overdue" ? "Overdue" : "Due soon"}</span>}
+            <button className="tr-btn tr-primary" onClick={() => onOpen(m.id)}>{st === "complete" ? "Rewatch" : st === "not_started" ? "Start" : "Continue"}</button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function LearnModule({ ctx, moduleId, onBack }) {
+  const { me, data, reload, setErr } = ctx;
+  const module = data.modules.find(m => m.id === moduleId);
+  const [urls, setUrls] = useState(null);
+  const [record, setRecord] = useState(() => data.records.find(r => r.module_id === moduleId && r.employee_id === me.employee_id) || null);
+  const [answers, setAnswers] = useState({});
+  const [result, setResult] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const lastSent = useRef(0);
+  const sending = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    api({ action: "video-url", moduleId }, "Could not load the video").then(u => active && setUrls(u)).catch(e => setErr(e.message));
+    return () => { active = false; };
+  }, [moduleId, setErr]);
+
+  const sendProgress = useCallback(async (position) => {
+    if (sending.current || record?.completed_at) return;
+    sending.current = true;
+    try {
+      const rec = await api({ action: "progress", moduleId, position }, "Could not save progress");
+      setRecord(rec);
+    } catch (e) { setErr(e.message); } finally { sending.current = false; }
+  }, [moduleId, record?.completed_at, setErr]);
+
+  function onTime(t) {
+    if (t - lastSent.current >= PROGRESS_EVERY_SECONDS) { lastSent.current = t; sendProgress(t); }
+  }
+  // Until the video is complete, don't allow skipping past what's been watched.
+  function onSeeking(v) {
+    if (record?.video_completed_at) return;
+    const limit = Math.max(record?.watched_seconds || 0, lastSent.current) + 2;
+    if (v.currentTime > limit) v.currentTime = limit;
+  }
+
+  async function submitQuiz() {
+    const quiz = module.quiz || [];
+    if (quiz.some(q => answers[q.id] === undefined)) { setErr("Answer every question first."); return; }
+    setBusy(true); setErr("");
+    try {
+      const r = await api({ action: "quiz", moduleId, answers }, "Could not submit the quiz");
+      setResult(r); setRecord(r.record);
+      if (!r.passed) setAnswers({});
+      await reload();
+    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+  }
+
+  if (!module) return null;
+  const st = trainingStatus(record, module);
+  const quiz = module.quiz || [];
+
+  return (
+    <div>
+      <button className="tr-btn tr-secondary" onClick={() => { reload(); onBack(); }} style={{ marginBottom: 10 }}>← All training</button>
+      <div className="tr-card">
+        <div style={{ fontWeight: 700, fontSize: 16 }}>{module.title}</div>
+        <div style={{ fontSize: 12, color: "var(--text-3)", marginBottom: 10 }}>{module.code} v{module.version_label}{module.description ? " · " + module.description : ""}</div>
+        <TrainingPlayer
+          videoUrl={urls?.videoUrl}
+          captionsUrl={urls?.captionsUrl}
+          onTime={onTime}
+          onSeeking={onSeeking}
+          onEnded={v => sendProgress(v.duration)}
+          onSendFeedback={fb => api({ action: "feedback", moduleId, ...fb, authorName: undefined }, "Could not send feedback")}
+          feedbackNote="Your trainer reads every comment; it's how these videos get better."
+        />
+        <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 10 }}>
+          <span className={"tr-pill " + STATUS_PILL[st]}>{STATUS_LABEL[st]}</span>
+          {!record?.video_completed_at && <span style={{ fontSize: 12, color: "var(--text-3)" }}>Watched {watchPercent(record, module)}%. Watch to the end to unlock {quiz.length ? "the quiz" : "the next step"}.</span>}
+          {st === "awaiting_signoff" && <span style={{ fontSize: 12 }}>Next: show a trainer you can do it on the floor. They'll sign you off.</span>}
+          {st === "complete" && <span style={{ fontSize: 12 }}>Completed {fmtDate(record.completed_at)} · certificate {record.certificate_code}</span>}
+        </div>
+      </div>
+
+      {st === "quiz" && (
+        <div className="tr-card">
+          <div className="tr-h">Quiz · pass mark {module.pass_mark}%</div>
+          {result && !result.passed && <div className="tr-box" style={{ color: "var(--danger)", fontSize: 12 }}>You scored {result.score}% ({result.correct}/{result.total}). Rewatch the parts you weren't sure of and try again.</div>}
+          {quiz.map((q, i) => (
+            <div key={q.id} style={{ marginBottom: 12 }}>
+              <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>{i + 1}. {q.prompt}</div>
+              {q.options.map((o, oi) => (
+                <label key={oi} style={{ display: "block", fontSize: 13, padding: "3px 0", cursor: "pointer" }}>
+                  <input type="radio" name={q.id} checked={answers[q.id] === oi} onChange={() => setAnswers(a => ({ ...a, [q.id]: oi }))} /> {o}
+                </label>
+              ))}
+            </div>
+          ))}
+          <button className="tr-btn tr-primary" disabled={busy} onClick={submitQuiz}>{busy ? "Checking…" : "Submit answers"}</button>
+        </div>
+      )}
+      {result?.passed && <div className="tr-card" style={{ color: "var(--accent-2)" }}>Passed with {result.score}%. {module.requires_signoff ? "A trainer will now sign off your hands-on demo." : "Training complete."}</div>}
+    </div>
+  );
+}
+
+// ---- Trainer: modules --------------------------------------------------------
+
+const EMPTY_MODULE = { code: "", title: "", description: "", versionLabel: "1.0", status: "draft", documentId: "", documentVersionLabel: "", passMark: 80, requiresSignoff: true, questions: [] };
+
+function ModulesTab({ ctx }) {
+  const { data } = ctx;
+  const [editing, setEditing] = useState(null); // module id or "new"
+  const fb = feedbackSummary(data.feedback);
+  if (editing) return <ModuleEditor ctx={ctx} moduleId={editing === "new" ? null : editing} onClose={() => setEditing(null)} />;
+  const sorted = [...data.modules].sort((a, b) => a.code.localeCompare(b.code) || b.version_label.localeCompare(a.version_label, undefined, { numeric: true }));
+  return (
+    <div>
+      <div style={{ display: "flex", marginBottom: 10 }}><div style={{ flex: 1 }} /><button className="tr-btn tr-primary" onClick={() => setEditing("new")}>+ New module</button></div>
+      {!sorted.length && <div className="tr-card" style={{ color: "var(--text-3)" }}>No modules yet. Create one, upload its video, write a short quiz, then make it active.</div>}
+      {sorted.length > 0 && (
+        <div className="tr-card" style={{ padding: 0, overflowX: "auto" }}>
+          <table className="tr-tbl">
+            <thead><tr><th>Module</th><th>Version</th><th>Status</th><th>Video</th><th>Quiz</th><th>Assigned</th><th>Complete</th><th>Feedback</th><th /></tr></thead>
+            <tbody>
+              {sorted.map(m => {
+                const assigned = data.assignments.filter(a => a.module_id === m.id).length;
+                const done = data.records.filter(r => r.module_id === m.id && r.completed_at).length;
+                const f = fb[m.id];
+                return (
+                  <tr key={m.id}>
+                    <td><b style={{ color: "var(--text)" }}>{m.title}</b><div style={{ fontSize: 11 }}>{m.code}</div></td>
+                    <td>v{m.version_label}</td>
+                    <td><span className={"tr-pill " + (m.status === "active" ? "tr-pill-green" : m.status === "draft" ? "tr-pill-amber" : "tr-pill-grey")}>{m.status}</span></td>
+                    <td>{m.video_path ? fmtClock(m.duration_seconds) : <span style={{ color: "var(--danger)" }}>none</span>}</td>
+                    <td>{(m.quiz || []).length || "—"}</td>
+                    <td>{assigned}</td>
+                    <td>{done}</td>
+                    <td>{f ? `${f.open} open${f.confusing ? ` · ${f.confusing} confusing` : ""}` : "—"}</td>
+                    <td><button className="tr-btn tr-secondary" onClick={() => setEditing(m.id)}>Open</button></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ModuleEditor({ ctx, moduleId, onClose }) {
+  const { data, reload, setErr } = ctx;
+  const existing = data.modules.find(m => m.id === moduleId) || null;
+  const [form, setForm] = useState(() => existing ? {
+    code: existing.code, title: existing.title, description: existing.description || "", versionLabel: existing.version_label,
+    status: existing.status, documentId: existing.document_id || "", documentVersionLabel: existing.document_version_label || "",
+    passMark: existing.pass_mark, requiresSignoff: existing.requires_signoff, questions: null,
+  } : { ...EMPTY_MODULE });
+  const [busy, setBusy] = useState("");
+  const [preview, setPreview] = useState(null);
+  const videoRef = useRef(null);
+  const capRef = useRef(null);
+  const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
+
+  useEffect(() => {
+    if (!moduleId) return;
+    let active = true;
+    api({ action: "module-quiz", moduleId }, "Could not load the quiz")
+      .then(q => active && setForm(f => ({ ...f, questions: q.questions.length ? q.questions : [] })))
+      .catch(e => setErr(e.message));
+    return () => { active = false; };
+  }, [moduleId, setErr]);
+
+  async function save(extra = {}) {
+    const questions = form.questions === null ? undefined : cleanQuestions(form.questions);
+    if (questions) {
+      const problems = quizProblems(questions);
+      if (problems.length) { setErr(problems[0]); return null; }
+    }
+    setBusy("save"); setErr("");
+    try {
+      const saved = await api({
+        action: "module-save", moduleId: moduleId || undefined,
+        module: {
+          code: form.code, title: form.title, description: form.description, versionLabel: form.versionLabel,
+          status: extra.status || form.status, documentId: form.documentId || null, documentVersionLabel: form.documentVersionLabel || null,
+          passMark: Number(form.passMark), requiresSignoff: form.requiresSignoff, ...(questions ? { questions } : {}),
+        },
+      }, "Could not save the module");
+      await reload();
+      return saved;
+    } catch (e) { setErr(e.message); return null; } finally { setBusy(""); }
+  }
+
+  async function upload(kind) {
+    const file = (kind === "video" ? videoRef : capRef).current?.files?.[0];
+    if (!file) { setErr("Choose a file first."); return; }
+    let id = moduleId;
+    if (!id) { const saved = await save(); if (!saved) return; id = saved.id; }
+    setBusy(kind); setErr("");
+    try {
+      const mimeType = kind === "video" ? (file.type || "video/mp4") : "text/vtt";
+      const durationSeconds = kind === "video" ? await videoDuration(file) : undefined;
+      const start = await api({ action: "media-upload-url", moduleId: id, kind, fileName: file.name, mimeType, fileSize: file.size }, "Could not start the upload");
+      const { error } = await supabase.storage.from("training-media").uploadToSignedUrl(start.path, start.token, file, { contentType: mimeType });
+      if (error) throw new Error("Upload failed: " + error.message);
+      await api({ action: "media-confirm", moduleId: id, kind, path: start.path, durationSeconds }, "Could not attach the file");
+      await reload();
+      if (!moduleId) onClose();
+    } catch (e) { setErr(e.message); } finally { setBusy(""); }
+  }
+
+  async function openPreview() {
+    try { setPreview(await api({ action: "video-url", moduleId }, "Could not load the video")); } catch (e) { setErr(e.message); }
+  }
+
+  const qs = form.questions || [];
+  const setQ = (i, patch) => set("questions", qs.map((q, j) => (j === i ? { ...q, ...patch } : q)));
+
+  return (
+    <div>
+      <button className="tr-btn tr-secondary" onClick={onClose} style={{ marginBottom: 10 }}>← Modules</button>
+      <div className="tr-card">
+        <div className="tr-h">{existing ? `Module ${existing.code} v${existing.version_label}` : "New module"}</div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: 10 }}>
+          <div><label className="tr-lbl">Code</label><input className="tr-inp" value={form.code} onChange={e => set("code", e.target.value)} placeholder="M12-VAPECAP" /></div>
+          <div style={{ gridColumn: "span 2" }}><label className="tr-lbl">Title</label><input className="tr-inp" value={form.title} onChange={e => set("title", e.target.value)} placeholder="Vape Cartridge Capping" /></div>
+          <div><label className="tr-lbl">Version</label><input className="tr-inp" value={form.versionLabel} onChange={e => set("versionLabel", e.target.value)} /></div>
+          <div><label className="tr-lbl">Status</label>
+            <select className="tr-inp" value={form.status} onChange={e => set("status", e.target.value)}>
+              <option value="draft">Draft (trainers only)</option><option value="active">Active (staff can take it)</option><option value="retired">Retired</option>
+            </select></div>
+          <div><label className="tr-lbl">Teaches SOP / document</label>
+            <select className="tr-inp" value={form.documentId} onChange={e => set("documentId", e.target.value)}>
+              <option value="">— none —</option>
+              {data.documents.filter(d => d.status !== "retired").sort((a, b) => a.doc_key.localeCompare(b.doc_key)).map(d => <option key={d.id} value={d.id}>{d.doc_key} · {d.title}</option>)}
+            </select></div>
+          <div><label className="tr-lbl">SOP version taught</label><input className="tr-inp" value={form.documentVersionLabel} onChange={e => set("documentVersionLabel", e.target.value)} placeholder="1.0" /></div>
+          <div><label className="tr-lbl">Quiz pass mark %</label><input className="tr-inp" type="number" min={1} max={100} value={form.passMark} onChange={e => set("passMark", e.target.value)} /></div>
+        </div>
+        <div style={{ marginTop: 10 }}><label className="tr-lbl">Description</label><textarea className="tr-inp" rows={2} value={form.description} onChange={e => set("description", e.target.value)} /></div>
+        <label style={{ fontSize: 12, display: "flex", gap: 6, alignItems: "center", marginTop: 8 }}>
+          <input type="checkbox" checked={form.requiresSignoff} onChange={e => set("requiresSignoff", e.target.checked)} /> Requires a trainer's hands-on sign-off (e-signed) before it counts as complete
+        </label>
+        <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
+          <button className="tr-btn tr-primary" disabled={!!busy} onClick={async () => { const s = await save(); if (s && !moduleId) onClose(); }}>{busy === "save" ? "Saving…" : "Save"}</button>
+        </div>
+      </div>
+
+      <div className="tr-card">
+        <div className="tr-h">Video and captions</div>
+        <div style={{ fontSize: 12, marginBottom: 8 }}>
+          {existing?.video_path ? <>Video: {fmtClock(existing.duration_seconds)} · {existing.video_size ? (existing.video_size / 1048576).toFixed(1) + " MB" : ""} <button className="tr-btn tr-secondary" onClick={openPreview}>Preview</button></> : "No video yet."}
+          {existing?.captions_path ? " · captions attached" : ""}
+        </div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 6 }}>
+          <input ref={videoRef} type="file" accept="video/mp4,video/webm" disabled={!!busy} />
+          <button className="tr-btn tr-secondary" disabled={!!busy} onClick={() => upload("video")}>{busy === "video" ? "Uploading…" : existing?.video_path ? "Replace video" : "Upload video"}</button>
+        </div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <input ref={capRef} type="file" accept=".vtt,text/vtt" disabled={!!busy} />
+          <button className="tr-btn tr-secondary" disabled={!!busy} onClick={() => upload("captions")}>{busy === "captions" ? "Uploading…" : "Upload captions (.vtt)"}</button>
+        </div>
+        <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 6 }}>MP4 or WebM up to 300 MB. Once anyone completes this version, the video and quiz are locked: save changes as a new version.</div>
+        {preview && <div style={{ marginTop: 10 }}><TrainingPlayer videoUrl={preview.videoUrl} captionsUrl={preview.captionsUrl} /></div>}
+      </div>
+
+      <div className="tr-card">
+        <div className="tr-h">Quiz ({qs.length} question{qs.length === 1 ? "" : "s"})</div>
+        {form.questions === null && moduleId && <div style={{ fontSize: 12, color: "var(--text-3)" }}>Loading quiz…</div>}
+        {qs.map((q, i) => (
+          <div key={i} className="tr-box">
+            <div style={{ display: "flex", gap: 8 }}>
+              <input className="tr-inp" value={q.prompt} onChange={e => setQ(i, { prompt: e.target.value })} placeholder={`Question ${i + 1}`} />
+              <button className="tr-btn tr-danger" onClick={() => set("questions", qs.filter((_, j) => j !== i))}>Remove</button>
+            </div>
+            {q.options.map((o, oi) => (
+              <div key={oi} style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 4 }}>
+                <input type="radio" name={`ans-${i}`} checked={q.answer === oi} onChange={() => setQ(i, { answer: oi })} title="Correct answer" />
+                <input className="tr-inp" value={o} onChange={e => setQ(i, { options: q.options.map((x, xi) => (xi === oi ? e.target.value : x)) })} placeholder={`Option ${oi + 1}`} />
+                {q.options.length > 2 && <button className="tr-btn tr-secondary" onClick={() => setQ(i, { options: q.options.filter((_, xi) => xi !== oi), answer: q.answer === oi ? null : q.answer > oi ? q.answer - 1 : q.answer })}>×</button>}
+              </div>
+            ))}
+            {q.options.length < 6 && <button className="tr-btn tr-secondary" style={{ marginTop: 4 }} onClick={() => setQ(i, { options: [...q.options, ""] })}>+ Option</button>}
+            <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 4 }}>Select the radio button next to the correct answer.</div>
+          </div>
+        ))}
+        {form.questions !== null || !moduleId ? <button className="tr-btn tr-secondary" onClick={() => set("questions", [...qs, blankQuestion()])}>+ Question</button> : null}
+        <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 6 }}>Answers are stored separately and never sent to learners. Click Save above after editing.</div>
+      </div>
+
+      {existing && <AssignPanel ctx={ctx} module={existing} />}
+      {existing && <ReviewLinksPanel ctx={ctx} module={existing} />}
+    </div>
+  );
+}
+
+function AssignPanel({ ctx, module }) {
+  const { data, reload, setErr } = ctx;
+  const [selected, setSelected] = useState([]);
+  const [due, setDue] = useState("");
+  const [busy, setBusy] = useState(false);
+  const staff = data.employees.filter(e => e.status !== "inactive" && e.status !== "terminated").sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  const assignments = new Map(data.assignments.filter(a => a.module_id === module.id).map(a => [a.employee_id, a]));
+
+  async function run(remove) {
+    if (!selected.length) { setErr("Tick at least one person."); return; }
+    setBusy(true); setErr("");
+    try { await api({ action: "assign", moduleId: module.id, employeeIds: selected, dueDate: due || null, remove }, "Could not update assignments"); setSelected([]); await reload(); }
+    catch (e) { setErr(e.message); } finally { setBusy(false); }
+  }
+
+  return (
+    <div className="tr-card">
+      <div className="tr-h">Assign to staff</div>
+      {!staff.length && <div style={{ fontSize: 12, color: "var(--text-3)" }}>No employees yet. Add them in Employees.</div>}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(220px,1fr))", gap: 4 }}>
+        {staff.map(e => {
+          const a = assignments.get(e.id);
+          const rec = data.records.find(r => r.module_id === module.id && r.employee_id === e.id);
+          const st = trainingStatus(rec, module);
+          return (
+            <label key={e.id} style={{ fontSize: 12, display: "flex", gap: 6, alignItems: "center" }}>
+              <input type="checkbox" checked={selected.includes(e.id)} onChange={ev => setSelected(s => (ev.target.checked ? [...s, e.id] : s.filter(x => x !== e.id)))} />
+              {e.name}{!e.user_id && <span title="No login linked" style={{ color: "var(--amber)" }}> ⚠</span>}
+              {a && <span className="tr-pill tr-pill-grey">assigned{a.due_date ? " · " + fmtDate(a.due_date) : ""}</span>}
+              {rec && <span className={"tr-pill " + STATUS_PILL[st]}>{STATUS_LABEL[st]}</span>}
+            </label>
+          );
+        })}
+      </div>
+      <div style={{ display: "flex", gap: 8, alignItems: "end", marginTop: 8, flexWrap: "wrap" }}>
+        <div><label className="tr-lbl">Due date (optional)</label><input type="date" className="tr-inp" value={due} onChange={e => setDue(e.target.value)} /></div>
+        <button className="tr-btn tr-primary" disabled={busy} onClick={() => run(false)}>Assign selected</button>
+        <button className="tr-btn tr-secondary" disabled={busy} onClick={() => run(true)}>Unassign selected</button>
+      </div>
+      <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 6 }}>⚠ = no login linked; that person can't take training until an admin links their login in Employees.</div>
+    </div>
+  );
+}
+
+function ReviewLinksPanel({ ctx, module }) {
+  const { data, reload, setErr } = ctx;
+  const [label, setLabel] = useState("");
+  const [days, setDays] = useState(14);
+  const [created, setCreated] = useState(null);
+  const links = data.links.filter(l => l.module_id === module.id);
+
+  async function create() {
+    if (!label.trim()) { setErr("Give the link a label, e.g. the reviewer's name."); return; }
+    setErr("");
+    try {
+      const l = await api({ action: "review-link-create", moduleId: module.id, label: label.trim(), days: Number(days) }, "Could not create the link");
+      setCreated(`${window.location.origin}/review/${l.token}`); setLabel(""); await reload();
+    } catch (e) { setErr(e.message); }
+  }
+  async function revoke(id) {
+    setErr("");
+    try { await api({ action: "review-link-revoke", linkId: id }, "Could not revoke the link"); await reload(); } catch (e) { setErr(e.message); }
+  }
+
+  return (
+    <div className="tr-card">
+      <div className="tr-h">Reviewer links (no login needed)</div>
+      <div style={{ fontSize: 12, color: "var(--text-3)", marginBottom: 8 }}>For someone outside ResinOps (a partner, consultant or new hire before onboarding) to watch this module and leave feedback. Each link works only for this module and expires.</div>
+      <div style={{ display: "flex", gap: 8, alignItems: "end", flexWrap: "wrap" }}>
+        <div style={{ flex: 1, minWidth: 180 }}><label className="tr-lbl">Label (who it's for)</label><input className="tr-inp" value={label} onChange={e => setLabel(e.target.value)} placeholder="Luke - review" /></div>
+        <div><label className="tr-lbl">Expires after (days)</label><input className="tr-inp" type="number" min={1} max={90} value={days} onChange={e => setDays(e.target.value)} style={{ width: 90 }} /></div>
+        <button className="tr-btn tr-primary" onClick={create}>Create link</button>
+      </div>
+      {created && (
+        <div className="tr-box" style={{ fontSize: 12 }}>
+          Copy this link now; it won't be shown again:<br />
+          <code style={{ wordBreak: "break-all" }}>{created}</code>{" "}
+          <button className="tr-btn tr-secondary" onClick={() => navigator.clipboard?.writeText(created)}>Copy</button>
+        </div>
+      )}
+      {links.length > 0 && (
+        <table className="tr-tbl" style={{ marginTop: 8 }}>
+          <thead><tr><th>Label</th><th>Created</th><th>Expires</th><th>Status</th><th /></tr></thead>
+          <tbody>
+            {links.map(l => {
+              const live = !l.revoked_at && Date.parse(l.expires_at) > Date.now();
+              return (
+                <tr key={l.id}>
+                  <td>{l.label}</td><td>{fmtDate(l.created_at)}</td><td>{fmtDate(l.expires_at)}</td>
+                  <td>{l.revoked_at ? "revoked" : live ? "active" : "expired"}</td>
+                  <td>{live && <button className="tr-btn tr-danger" onClick={() => revoke(l.id)}>Revoke</button>}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
+// ---- Trainer: sign-offs ------------------------------------------------------
+
+function SignoffsTab({ ctx, queue }) {
+  const { me, data, reload, setErr } = ctx;
+  const [signing, setSigning] = useState(null); // { record, module, employee, notes }
+  const [notes, setNotes] = useState({});
+  const emp = id => data.employees.find(e => e.id === id);
+  const mod = id => data.modules.find(m => m.id === id);
+
+  function buildPdf({ record, module, employee, note }) {
+    const pdf = new jsPDF();
+    let y = 18;
+    pdf.setFontSize(15); pdf.setFont(undefined, "bold"); pdf.text("Training Hands-On Sign-Off", 14, y); y += 10;
+    pdf.setFontSize(10); pdf.setFont(undefined, "normal");
+    [
+      `Employee: ${employee?.name || record.employee_id}`,
+      `Module: ${module.title} (${module.code} v${module.version_label})`,
+      `Video completed: ${fmtDate(record.video_completed_at)}`,
+      `Quiz: ${(module.quiz || []).length ? `${record.quiz_score}% (pass mark ${module.pass_mark}%)` : "none"}`,
+      `Notes: ${note || "-"}`,
+    ].forEach(l => { pdf.text(pdf.splitTextToSize(l, 180), 14, y); y += 7; });
+    y += 6;
+    pdf.text(pdf.splitTextToSize("By signing I confirm I observed this employee perform the procedure correctly on the floor, and that they are competent to perform it.", 180), 14, y);
+    return pdf;
+  }
+
+  async function finish(sig) {
+    const { record, note } = signing;
+    try { await api({ action: "signoff", recordId: record.id, signatureId: sig.id, notes: note || undefined }, "Could not record the sign-off"); await reload(); }
+    catch (e) { setErr(e.message); } finally { setSigning(null); }
+  }
+
+  if (!queue.length) return <div className="tr-card" style={{ color: "var(--text-3)" }}>Nobody is waiting for a hands-on sign-off.</div>;
+  return (
+    <div>
+      {queue.map(r => {
+        const m = mod(r.module_id), e = emp(r.employee_id);
+        const own = r.employee_id === me.employee_id;
+        return (
+          <div key={r.id} className="tr-card">
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              <div style={{ flex: 1, minWidth: 220 }}>
+                <b>{e?.name || "Employee"}</b> · {m.title} <span style={{ fontSize: 11, color: "var(--text-3)" }}>{m.code} v{m.version_label}</span>
+                <div style={{ fontSize: 11, color: "var(--text-3)" }}>Video {fmtDate(r.video_completed_at)}{(m.quiz || []).length ? ` · quiz ${r.quiz_score}% (${r.quiz_attempts} attempt${r.quiz_attempts === 1 ? "" : "s"})` : ""}</div>
+              </div>
+              <input className="tr-inp" style={{ maxWidth: 300 }} placeholder="Notes from the demo (optional)" value={notes[r.id] || ""} onChange={ev => setNotes(n => ({ ...n, [r.id]: ev.target.value }))} />
+              <button className="tr-btn tr-primary" disabled={own} title={own ? "Another trainer must sign off your own training" : ""} onClick={() => setSigning({ record: r, module: m, employee: e, note: notes[r.id] || "" })}>Sign off…</button>
+            </div>
+          </div>
+        );
+      })}
+      {signing && (
+        <SignToConfirmModal
+          title={`Sign off ${signing.employee?.name || "employee"}`}
+          description={`Confirms you watched ${signing.employee?.name || "this employee"} perform "${signing.module.title}" correctly. This completes the training and issues a certificate.`}
+          documentType="training_signoff"
+          documentId={signing.record.id}
+          documentLabel={`Hands-on sign-off: ${signing.employee?.name || signing.record.employee_id} - ${signing.module.code} v${signing.module.version_label}`}
+          facilityId={getCurrentFacility()}
+          buildPdf={() => buildPdf(signing)}
+          onSigned={finish}
+          onCancel={() => setSigning(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+// ---- Trainer: feedback -------------------------------------------------------
+
+function FeedbackTab({ ctx }) {
+  const { data, reload, setErr } = ctx;
+  const [moduleFilter, setModuleFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("open");
+  const [notes, setNotes] = useState({});
+  const mod = id => data.modules.find(m => m.id === id);
+  const list = sortFeedback(data.feedback.filter(f => (!moduleFilter || f.module_id === moduleFilter) && (!statusFilter || f.status === statusFilter)));
+
+  async function setStatus(f, status) {
+    setErr("");
+    try { await api({ action: "feedback-resolve", feedbackId: f.id, status, note: notes[f.id] || undefined }, "Could not update the feedback"); await reload(); }
+    catch (e) { setErr(e.message); }
+  }
+
+  function exportCsv() {
+    const esc = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const rows = [["Module", "Version", "Time", "Author", "Rating", "Comment", "Status", "Resolution", "Date"]]
+      .concat(list.map(f => { const m = mod(f.module_id); return [m?.code, m?.version_label, f.at_seconds != null ? fmtClock(f.at_seconds) : "", f.author_name, f.rating || "", f.comment || "", f.status, f.resolution_note || "", f.created_at?.slice(0, 10)]; }));
+    const blob = new Blob([rows.map(r => r.map(esc).join(",")).join("\n")], { type: "text/csv" });
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "training-feedback.csv"; a.click(); URL.revokeObjectURL(a.href);
+  }
+
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+        <select className="tr-inp" style={{ maxWidth: 280 }} value={moduleFilter} onChange={e => setModuleFilter(e.target.value)}>
+          <option value="">All modules</option>
+          {data.modules.map(m => <option key={m.id} value={m.id}>{m.code} v{m.version_label} · {m.title}</option>)}
+        </select>
+        <select className="tr-inp" style={{ maxWidth: 160 }} value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
+          <option value="open">Open</option><option value="resolved">Resolved</option><option value="wont_fix">Won't fix</option><option value="">All</option>
+        </select>
+        <div style={{ flex: 1 }} />
+        <button className="tr-btn tr-secondary" onClick={exportCsv} disabled={!list.length}>Export CSV</button>
+      </div>
+      {!list.length && <div className="tr-card" style={{ color: "var(--text-3)" }}>No feedback here.</div>}
+      {list.map(f => {
+        const m = mod(f.module_id);
+        return (
+          <div key={f.id} className="tr-card">
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", fontSize: 12 }}>
+              <b>{m?.code} v{m?.version_label}</b>
+              {f.at_seconds != null && <span className="tr-pill tr-pill-blue">at {fmtClock(f.at_seconds)}</span>}
+              {f.rating && <span className={"tr-pill " + (f.rating === "confusing" ? "tr-pill-amber" : "tr-pill-green")}>{f.rating}</span>}
+              <span style={{ color: "var(--text-3)" }}>{f.author_name} · {fmtDate(f.created_at)}</span>
+              <div style={{ flex: 1 }} />
+              <span className={"tr-pill " + (f.status === "open" ? "tr-pill-red" : "tr-pill-grey")}>{f.status.replace("_", " ")}</span>
+            </div>
+            {f.comment && <div style={{ fontSize: 13, marginTop: 6, whiteSpace: "pre-wrap" }}>{f.comment}</div>}
+            {f.resolution_note && <div style={{ fontSize: 12, marginTop: 4, color: "var(--text-3)" }}>Resolution: {f.resolution_note}</div>}
+            <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+              <input className="tr-inp" style={{ maxWidth: 380 }} placeholder="What was done (optional)" value={notes[f.id] || ""} onChange={e => setNotes(n => ({ ...n, [f.id]: e.target.value }))} />
+              {f.status === "open"
+                ? <><button className="tr-btn tr-primary" onClick={() => setStatus(f, "resolved")}>Resolved</button><button className="tr-btn tr-secondary" onClick={() => setStatus(f, "wont_fix")}>Won't fix</button></>
+                : <button className="tr-btn tr-secondary" onClick={() => setStatus(f, "open")}>Reopen</button>}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ---- Trainer: records & certificates --------------------------------------------
+
+function RecordsTab({ ctx }) {
+  const { data, facilityName, setErr } = ctx;
+  const [search, setSearch] = useState("");
+  const emp = useMemo(() => new Map(data.employees.map(e => [e.id, e])), [data.employees]);
+  const mod = useMemo(() => new Map(data.modules.map(m => [m.id, m])), [data.modules]);
+  const docs = useMemo(() => new Map(data.documents.map(d => [d.id, d])), [data.documents]);
+  const q = search.trim().toLowerCase();
+  const rows = data.records.filter(r => {
+    if (!q) return true;
+    const e = emp.get(r.employee_id), m = mod.get(r.module_id);
+    return [e?.name, m?.title, m?.code, r.certificate_code].some(s => String(s || "").toLowerCase().includes(q));
+  }).sort((a, b) => String(emp.get(a.employee_id)?.name).localeCompare(String(emp.get(b.employee_id)?.name)) || String(b.completed_at || "").localeCompare(String(a.completed_at || "")));
+
+  function certPdf(records) {
+    const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "letter" });
+    records.forEach((r, i) => {
+      if (i) pdf.addPage("letter", "landscape");
+      const m = mod.get(r.module_id);
+      drawCertificate(pdf, certificateFacts({ record: r, module: m, employee: emp.get(r.employee_id), document: m?.document_id ? docs.get(m.document_id) : null }), facilityName);
+    });
+    return pdf;
+  }
+  function one(r) {
+    try { const m = mod.get(r.module_id); downloadPdf(certPdf([r]), certificateFileName(emp.get(r.employee_id)?.name, m?.code, r.certificate_code)); }
+    catch (e) { setErr("Could not build the certificate: " + e.message); }
+  }
+  function allFor(employeeId) {
+    const list = data.records.filter(r => r.employee_id === employeeId && r.completed_at);
+    if (!list.length) return;
+    try { downloadPdf(certPdf(list), certificateFileName(emp.get(employeeId)?.name, "all-modules", new Date().toISOString().slice(0, 10))); }
+    catch (e) { setErr("Could not build the certificates: " + e.message); }
+  }
+
+  const completedBy = new Set(data.records.filter(r => r.completed_at).map(r => r.employee_id));
+  return (
+    <div>
+      <div className="tr-card" style={{ fontSize: 12 }}>
+        Completion certificates are PDFs you can upload to an employee's documents in your payroll/HR system (for example Gusto). Use <b>All certificates</b> to get one PDF per employee with a page per completed module.
+      </div>
+      <div style={{ display: "flex", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+        <input className="tr-inp" style={{ maxWidth: 320 }} placeholder="Search name, module or certificate code (TRN-…)" value={search} onChange={e => setSearch(e.target.value)} />
+        <div style={{ flex: 1 }} />
+        {[...completedBy].map(id => <button key={id} className="tr-btn tr-secondary" onClick={() => allFor(id)}>All certificates: {emp.get(id)?.name || "employee"}</button>)}
+      </div>
+      <div className="tr-card" style={{ padding: 0, overflowX: "auto" }}>
+        <table className="tr-tbl">
+          <thead><tr><th>Employee</th><th>Module</th><th>Status</th><th>Watched</th><th>Quiz</th><th>Sign-off</th><th>Certificate</th><th /></tr></thead>
+          <tbody>
+            {!rows.length && <tr><td colSpan={8} style={{ textAlign: "center", color: "var(--text-3)" }}>No training records yet.</td></tr>}
+            {rows.map(r => {
+              const m = mod.get(r.module_id), st = trainingStatus(r, m);
+              return (
+                <tr key={r.id}>
+                  <td>{emp.get(r.employee_id)?.name || "—"}</td>
+                  <td>{m ? `${m.code} v${m.version_label}` : "—"}<div style={{ fontSize: 11 }}>{m?.title}</div></td>
+                  <td><span className={"tr-pill " + STATUS_PILL[st]}>{STATUS_LABEL[st]}</span></td>
+                  <td>{r.video_completed_at ? fmtDate(r.video_completed_at) : watchPercent(r, m) + "%"}</td>
+                  <td>{r.quiz_score != null ? `${r.quiz_score}% (${r.quiz_attempts})` : "—"}</td>
+                  <td>{r.signoff_at ? `${r.signoff_name} · ${fmtDate(r.signoff_at)}` : "—"}</td>
+                  <td style={{ fontFamily: "monospace" }}>{r.certificate_code || "—"}</td>
+                  <td>{r.completed_at && <button className="tr-btn tr-secondary" onClick={() => one(r)}>PDF</button>}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
