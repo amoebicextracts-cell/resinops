@@ -161,7 +161,6 @@ async function moduleSave(ctx) {
       if (keyError) return sendApiError(res, 502, 'Unable to load the current quiz', requestId);
       if (sameQuiz(old.quiz, key?.answers, quizSplit.quiz, quizSplit.answers)) quizSplit = null;
     }
-    if (quizSplit) row.quiz = quizSplit.quiz;
     const contentChanged = row.version_label !== old.version_label || row.code !== old.code || quizSplit !== null
       || (row.duration_seconds !== undefined && row.duration_seconds !== old.duration_seconds)
       || (row.pass_mark !== undefined && row.pass_mark !== old.pass_mark)
@@ -177,7 +176,6 @@ async function moduleSave(ctx) {
     }
     saved = data;
   } else {
-    if (quizSplit) row.quiz = quizSplit.quiz;
     if (row.status === 'active') row.status = 'draft'; // no video yet
     const { data, error } = await admin.from('training_modules')
       .insert({ ...row, facility_id: facilityId, created_by: auth.user.id }).select('*').single();
@@ -189,15 +187,16 @@ async function moduleSave(ctx) {
     saved = data;
   }
 
+  // Questions and answer key are saved together in one transaction
+  // (training_save_quiz), never as two separate writes.
   if (quizSplit) {
-    const { error } = await admin.from('training_quiz_keys').upsert({
-      module_id: saved.id, facility_id: facilityId, answers: quizSplit.answers, updated_at: new Date().toISOString(),
-    });
-    if (isLockError(error)) return sendApiError(res, 409, LOCKED_MESSAGE, requestId);
+    const { data, error } = await admin.rpc('training_save_quiz', { p_module: saved.id, p_quiz: quizSplit.quiz, p_answers: quizSplit.answers });
+    if (isLockError(error)) return sendApiError(res, 409, `Details saved, but the quiz was not changed. ${LOCKED_MESSAGE}`, requestId);
     if (error) {
       logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error);
-      return sendApiError(res, 502, 'Module saved, but the quiz answers could not be saved. Save again.', requestId);
+      return sendApiError(res, 502, 'Details saved, but the quiz could not be saved. Save again.', requestId);
     }
+    saved = data;
   }
   return res.status(200).json({ data: saved });
 }

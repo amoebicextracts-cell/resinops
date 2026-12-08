@@ -363,6 +363,36 @@ $$;
 revoke all on function public.training_record_quiz_attempt(uuid, integer, boolean) from public, anon, authenticated;
 grant execute on function public.training_record_quiz_attempt(uuid, integer, boolean) to service_role;
 
+-- Save a quiz's questions and answer key together, in one transaction,
+-- under the module row lock: either both change or neither does, so a
+-- learner finishing the video mid-save can't leave new questions graded
+-- against old answers. The content-lock triggers still apply.
+create or replace function public.training_save_quiz(p_module uuid, p_quiz jsonb, p_answers jsonb)
+returns public.training_modules
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare m public.training_modules;
+begin
+  if jsonb_typeof(p_quiz) <> 'array' or jsonb_typeof(p_answers) <> 'object' then
+    raise exception 'quiz must be an array and answers an object';
+  end if;
+  select * into m from public.training_modules where id = p_module for update;
+  if not found then
+    raise exception 'module % not found', p_module;
+  end if;
+  update public.training_modules set quiz = p_quiz where id = p_module returning * into m;
+  insert into public.training_quiz_keys (module_id, facility_id, answers, updated_at)
+  values (p_module, m.facility_id, p_answers, now())
+  on conflict (module_id) do update set answers = excluded.answers, updated_at = excluded.updated_at;
+  return m;
+end;
+$$;
+
+revoke all on function public.training_save_quiz(uuid, jsonb, jsonb) from public, anon, authenticated;
+grant execute on function public.training_save_quiz(uuid, jsonb, jsonb) to service_role;
+
 -- Append a completion to employees.trainings in one statement, so two
 -- trainers finishing different modules at once can't drop each other's
 -- entry (no read-modify-write of the array in the API).

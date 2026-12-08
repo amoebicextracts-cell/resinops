@@ -1,7 +1,7 @@
 begin;
 
 create extension if not exists pgtap with schema extensions;
-select plan(28);
+select plan(31);
 
 insert into auth.users (
   id, instance_id, aud, role, email, encrypted_password,
@@ -97,6 +97,23 @@ select throws_ok(
 select lives_ok(
   $$update public.training_modules set status = 'retired', title = 'Locked (retired)' where id = 'a9000000-0000-0000-0000-000000000004'$$,
   'a locked version can still be renamed or retired'
+);
+
+-- Questions and answers are saved together, or not at all.
+select public.training_save_quiz('a9000000-0000-0000-0000-000000000003', '[{"id":"q1","prompt":"new","options":["a","b"]}]', '{"q1": 1}');
+select results_eq(
+  $$select m.quiz -> 0 ->> 'prompt', k.answers ->> 'q1' from public.training_modules m
+    join public.training_quiz_keys k on k.module_id = m.id where m.id = 'a9000000-0000-0000-0000-000000000003'$$,
+  $$values ('new', '1')$$,
+  'saving a quiz writes the questions and the answer key together'
+);
+select throws_ok(
+  $$select public.training_save_quiz('a9000000-0000-0000-0000-000000000004', '[{"id":"q1","prompt":"changed","options":["a","b"]}]', '{"q1": 1}')$$,
+  'P0001', null, 'a quiz save on a locked version is refused'
+);
+select is(
+  (select quiz -> 0 ->> 'prompt' from public.training_modules where id = 'a9000000-0000-0000-0000-000000000004'),
+  'x', 'a refused quiz save leaves the questions unchanged'
 );
 
 -- Quiz attempts are atomic and a pass can't be overwritten.
