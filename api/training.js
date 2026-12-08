@@ -147,6 +147,7 @@ async function moduleSave(ctx) {
   if (m.passMark !== undefined) row.pass_mark = m.passMark;
   if (m.requiresSignoff !== undefined) row.requires_signoff = m.requiresSignoff;
   let quizSplit = m.questions !== undefined ? splitQuiz(m.questions) : null;
+  let pendingStatus = null;
 
   let saved;
   if (moduleId) {
@@ -167,6 +168,13 @@ async function moduleSave(ctx) {
       || (row.requires_signoff !== undefined && row.requires_signoff !== old.requires_signoff);
     if (contentChanged && await contentLocked(admin, moduleId)) return sendApiError(res, 409, LOCKED_MESSAGE, requestId);
     if (row.status === 'active' && !(old.video_path)) return sendApiError(res, 409, 'Upload the video before making the module active.', requestId);
+    // Publishing is the LAST write: if the quiz is changing in this save,
+    // hold the status change until the quiz has saved, so a failed quiz
+    // save can never leave an active module without its quiz.
+    if (quizSplit && row.status !== undefined && row.status !== old.status) {
+      pendingStatus = row.status;
+      delete row.status;
+    }
     const { data, error } = await admin.from('training_modules').update(row).eq('id', moduleId).select('*').single();
     if (error?.code === '23505') return sendApiError(res, 409, `Version ${row.version_label} of ${row.code} already exists.`, requestId);
     if (isLockError(error)) return sendApiError(res, 409, LOCKED_MESSAGE, requestId);
@@ -191,10 +199,18 @@ async function moduleSave(ctx) {
   // (training_save_quiz), never as two separate writes.
   if (quizSplit) {
     const { data, error } = await admin.rpc('training_save_quiz', { p_module: saved.id, p_quiz: quizSplit.quiz, p_answers: quizSplit.answers });
-    if (isLockError(error)) return sendApiError(res, 409, `Details saved, but the quiz was not changed. ${LOCKED_MESSAGE}`, requestId);
+    if (isLockError(error)) return sendApiError(res, 409, `Details saved, but the quiz${pendingStatus ? ' and status were' : ' was'} not changed. ${LOCKED_MESSAGE}`, requestId);
     if (error) {
       logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error);
-      return sendApiError(res, 502, 'Details saved, but the quiz could not be saved. Save again.', requestId);
+      return sendApiError(res, 502, `Details saved, but the quiz${pendingStatus ? ' and status' : ''} could not be saved. Save again.`, requestId);
+    }
+    saved = data;
+  }
+  if (pendingStatus) {
+    const { data, error } = await admin.from('training_modules').update({ status: pendingStatus }).eq('id', saved.id).select('*').single();
+    if (error) {
+      logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, error);
+      return sendApiError(res, 502, `Quiz saved, but the status was not changed to ${pendingStatus}. Save again.`, requestId);
     }
     saved = data;
   }
