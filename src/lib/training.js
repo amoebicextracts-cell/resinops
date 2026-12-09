@@ -36,6 +36,16 @@ export function fmtClock(seconds) {
   return (h ? `${h}:` : '') + `${mm}:${String(r).padStart(2, '0')}`;
 }
 
+/** "12:34" -> 754, "1:02:05" -> 3725, "90" -> 90; null if not a valid length. */
+export function parseClock(text) {
+  const t = String(text ?? '').trim();
+  if (!/^\d+(:\d{1,2}){0,2}$/.test(t)) return null;
+  const parts = t.split(':').map(Number);
+  if (parts.slice(1).some(n => n > 59)) return null;
+  const s = parts.reduce((acc, n) => acc * 60 + n, 0);
+  return s >= 1 && s <= 36000 ? s : null;
+}
+
 export function watchPercent(record, module) {
   const d = module?.duration_seconds;
   if (!d) return 0;
