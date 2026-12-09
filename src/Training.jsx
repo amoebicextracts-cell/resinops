@@ -19,7 +19,7 @@ import SignToConfirmModal from "./SignToConfirmModal.jsx";
 import { authenticatedApiFetch, formatApiError } from "./lib/api";
 import { supabase, isSupabaseEnabled, getCurrentFacility } from "./lib/supabase";
 import {
-  STATUS_LABEL, STATUS_PILL, trainingStatus, fmtClock, watchPercent, dueState, signoffQueue,
+  STATUS_LABEL, STATUS_PILL, trainingStatus, fmtClock, parseClock, watchPercent, dueState, signoffQueue,
   feedbackSummary, sortFeedback, blankQuestion, quizProblems, cleanQuestions,
   certificateFacts, certificateFileName, drawCertificate, csvCell,
 } from "./lib/training";
@@ -374,12 +374,24 @@ function ModuleEditor({ ctx, moduleId, onClose }) {
   async function upload(kind) {
     const file = (kind === "video" ? videoRef : capRef).current?.files?.[0];
     if (!file) { setErr("Choose a file first."); return; }
+    // Know the video's length before creating anything, so a failed
+    // detection never leaves a half-made module behind.
+    let durationSeconds;
+    if (kind === "video") {
+      setBusy(kind);
+      durationSeconds = (await videoDuration(file)) ?? parseClock(manualLength);
+      if (!durationSeconds) {
+        setBusy("");
+        setNeedLength(true);
+        setErr("This browser couldn't read the video's length. Enter it below (for example 12:34) and upload again.");
+        return;
+      }
+    }
     let id = moduleId;
-    if (!id) { const saved = await save(); if (!saved) return; id = saved.id; }
+    if (!id) { const saved = await save(); if (!saved) { setBusy(""); return; } id = saved.id; }
     setBusy(kind); setErr("");
     try {
       const mimeType = kind === "video" ? (file.type || "video/mp4") : "text/vtt";
-      const durationSeconds = kind === "video" ? await videoDuration(file) : undefined;
       const start = await api({ action: "media-upload-url", moduleId: id, kind, fileName: file.name, mimeType, fileSize: file.size }, "Could not start the upload");
       const { error } = await supabase.storage.from("training-media").uploadToSignedUrl(start.path, start.token, file, { contentType: mimeType });
       if (error) throw new Error("Upload failed: " + error.message);
@@ -388,6 +400,9 @@ function ModuleEditor({ ctx, moduleId, onClose }) {
       if (!moduleId) onClose();
     } catch (e) { setErr(e.message); } finally { setBusy(""); }
   }
+
+  const [manualLength, setManualLength] = useState("");
+  const [needLength, setNeedLength] = useState(false);
 
   async function openPreview() {
     try { setPreview(await api({ action: "video-url", moduleId }, "Could not load the video")); } catch (e) { setErr(e.message); }
@@ -433,9 +448,16 @@ function ModuleEditor({ ctx, moduleId, onClose }) {
           {existing?.captions_path ? " · captions attached" : ""}
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 6 }}>
-          <input ref={videoRef} type="file" accept="video/mp4,video/webm" disabled={!!busy} />
+          <input ref={videoRef} type="file" accept="video/mp4,video/webm" disabled={!!busy} onChange={() => { setManualLength(""); setNeedLength(false); }} />
           <button className="tr-btn tr-secondary" disabled={!!busy} onClick={() => upload("video")}>{busy === "video" ? "Uploading…" : existing?.video_path ? "Replace video" : "Upload video"}</button>
         </div>
+        {needLength && (
+          <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6, fontSize: 12 }}>
+            <label className="tr-lbl" style={{ margin: 0 }}>Video length</label>
+            <input className="tr-inp" style={{ width: 110 }} value={manualLength} onChange={e => setManualLength(e.target.value)} placeholder="12:34" />
+            {manualLength && !parseClock(manualLength) ? <span style={{ color: "var(--danger)" }}>Use m:ss or h:mm:ss</span> : null}
+          </div>
+        )}
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
           <input ref={capRef} type="file" accept=".vtt,text/vtt" disabled={!!busy} />
           <button className="tr-btn tr-secondary" disabled={!!busy} onClick={() => upload("captions")}>{busy === "captions" ? "Uploading…" : "Upload captions (.vtt)"}</button>

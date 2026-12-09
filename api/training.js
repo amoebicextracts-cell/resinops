@@ -163,6 +163,7 @@ async function moduleSave(ctx) {
       if (sameQuiz(old.quiz, key?.answers, quizSplit.quiz, quizSplit.answers)) quizSplit = null;
     }
     const contentChanged = row.version_label !== old.version_label || row.code !== old.code || quizSplit !== null
+      || row.document_id !== (old.document_id ?? null) || row.document_version_label !== (old.document_version_label ?? null)
       || (row.duration_seconds !== undefined && row.duration_seconds !== old.duration_seconds)
       || (row.pass_mark !== undefined && row.pass_mark !== old.pass_mark)
       || (row.requires_signoff !== undefined && row.requires_signoff !== old.requires_signoff);
@@ -258,6 +259,12 @@ async function mediaConfirm(ctx) {
   if (!['video', 'captions'].includes(kind)) return sendApiError(res, 400, 'kind must be video or captions', requestId);
   const prefix = `${facilityId}/${moduleId}/${kind}-`;
   if (typeof path !== 'string' || !path.startsWith(prefix) || path.includes('..')) return sendApiError(res, 400, 'Invalid upload path', requestId);
+  // Completion is measured against the video's length, so a video is only
+  // attached with a valid one (never left null or kept from the old file).
+  const durationSeconds = req.body.durationSeconds;
+  if (kind === 'video' && !(Number.isInteger(durationSeconds) && durationSeconds > 0 && durationSeconds <= 36000)) {
+    return sendApiError(res, 400, 'The video length is required. Enter it if it could not be detected.', requestId);
+  }
   const found = await loadModule(admin, facilityId, moduleId);
   if (found.error) return sendApiError(res, found.status, found.error, requestId);
 
@@ -270,11 +277,8 @@ async function mediaConfirm(ctx) {
   if (listError || !object) return sendApiError(res, 409, 'Upload not found in storage. Try uploading again.', requestId);
 
   const update = kind === 'video'
-    ? { video_path: path, video_size: object.metadata?.size ?? null, video_sha256: null }
+    ? { video_path: path, video_size: object.metadata?.size ?? null, video_sha256: null, duration_seconds: durationSeconds }
     : { captions_path: path };
-  if (kind === 'video' && Number.isInteger(req.body.durationSeconds) && req.body.durationSeconds > 0 && req.body.durationSeconds <= 36000) {
-    update.duration_seconds = req.body.durationSeconds;
-  }
   // The database refuses a new video on a locked version, even if the
   // upload was started before the first learner finished.
   const { data, error } = await admin.from('training_modules').update(update).eq('id', moduleId).select('*').single();

@@ -1,7 +1,7 @@
 begin;
 
 create extension if not exists pgtap with schema extensions;
-select plan(31);
+select plan(32);
 
 insert into auth.users (
   id, instance_id, aud, role, email, encrypted_password,
@@ -114,6 +114,10 @@ select throws_ok(
 select is(
   (select quiz -> 0 ->> 'prompt' from public.training_modules where id = 'a9000000-0000-0000-0000-000000000004'),
   'x', 'a refused quiz save leaves the questions unchanged'
+);
+select throws_ok(
+  $$update public.training_modules set document_version_label = '9.9' where id = 'a9000000-0000-0000-0000-000000000004'$$,
+  'P0001', null, 'the SOP version a module teaches is locked once people have trained on it'
 );
 
 -- Quiz attempts are atomic and a pass can't be overwritten.

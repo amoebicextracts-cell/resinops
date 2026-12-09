@@ -29,7 +29,7 @@ import {
   cleanQuestions,
   dueState,
   feedbackSummary,
-  fmtClock,
+  fmtClock, parseClock,
   quizProblems,
   reviewTokenFromPath,
   signoffQueue,
@@ -273,4 +273,14 @@ test('CSV export neutralises formulas in feedback', async () => {
   for (const lead of ['+', '-', '@', '\t']) assert.ok(csvCell(`${lead}1`).startsWith(`"'`), lead);
   assert.equal(csvCell('Lever is different'), '"Lever is different"');
   assert.equal(csvCell(null), '""');
+});
+
+test('parseClock reads typed video lengths', () => {
+  assert.equal(parseClock('12:34'), 754);
+  assert.equal(parseClock('1:02:05'), 3725);
+  assert.equal(parseClock('90'), 90);
+  assert.equal(parseClock('0'), null);
+  assert.equal(parseClock('1:75'), null);
+  assert.equal(parseClock('abc'), null);
+  assert.equal(parseClock(''), null);
 });
