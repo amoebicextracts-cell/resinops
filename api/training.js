@@ -24,6 +24,7 @@
 // missed, never what the right answers are.
 // ============================================================
 
+import { randomUUID } from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
 import { authenticateRequest, requireFacilityMember } from './_auth.js';
 import { applyCors, checkRateLimit, isOriginAllowed } from './_request-security.js';
@@ -54,6 +55,7 @@ import {
   validateReviewLinkRevoke,
   validateSignoff,
   validateTokenOnly,
+  decodeSignaturePng, namesMatch, needsAttestation, validateAttest, validateRecordAction,
 } from './_training.js';
 
 const BUCKET = 'training-media';
@@ -346,7 +348,7 @@ async function completeRecord(admin, record, module, extra) {
 
 /** No hands-on sign-off needed and everything else is done? Then it's complete. */
 function readyToSelfComplete(record, module) {
-  if (record.completed_at || module.requires_signoff || !record.video_completed_at) return false;
+  if (record.completed_at || module.requires_signoff || !record.video_completed_at || needsAttestation(record)) return false;
   return !(module.quiz || []).length || !!record.quiz_passed_at;
 }
 
@@ -367,6 +369,7 @@ async function signoff(ctx) {
   const module = found.module;
   if (!record.video_completed_at) return sendApiError(res, 409, 'The video has not been watched yet', requestId);
   if ((module.quiz || []).length && !record.quiz_passed_at) return sendApiError(res, 409, 'The quiz has not been passed yet', requestId);
+  if (needsAttestation(record)) return sendApiError(res, 409, 'The employee has not signed the attestation for this session yet', requestId);
   // Nobody signs off their own training.
   if (record.user_id === auth.user.id || (me.employeeId && me.employeeId === record.employee_id)) {
     return sendApiError(res, 403, 'You cannot sign off your own training. Ask another trainer.', requestId);
@@ -477,17 +480,54 @@ async function loadOrCreateRecord(admin, facilityId, module, employeeId, userId)
   return error ? { error } : { record: data };
 }
 
+// Trainer-led sessions are only for staff without a login of their own:
+// anyone with a login takes training on their own account.
+async function loadSupervisedEmployee(admin, facilityId, employeeId) {
+  const { data, error } = await admin.from('employees').select('id, name, status, user_id, facility_id').eq('id', employeeId).maybeSingle();
+  if (error) return { error: 'Unable to look up the employee', status: 502 };
+  if (!data || data.facility_id !== facilityId) return { error: 'Employee not found', status: 404 };
+  if (data.user_id) return { error: `${data.name} has a ResinOps login, so they take training on their own account.`, status: 409 };
+  if (data.status === 'inactive' || data.status === 'terminated') return { error: 'This employee is not active', status: 409 };
+  return { employee: data };
+}
+
 async function learnerContext(ctx) {
-  const { req, admin } = ctx;
-  const me = await whoAmI(ctx.auth, req.body.facilityId);
+  const { req, admin, auth } = ctx;
+  const me = await whoAmI(auth, req.body.facilityId);
   if (me.error) return me;
-  if (!me.employeeId) return { error: 'Your login is not linked to an employee record yet. Ask an admin to link it in Employees.', status: 409 };
+  const supervised = req.body.employeeId !== undefined;
+  let employee = null;
+  if (supervised) {
+    if (me.access !== 'manage') return { error: 'Only a trainer can run a trainer-led session', status: 403 };
+    const found = await loadSupervisedEmployee(admin, req.body.facilityId, req.body.employeeId);
+    if (found.error) return found;
+    employee = found.employee;
+  } else if (!me.employeeId) {
+    return { error: 'Your login is not linked to an employee record yet. Ask an admin to link it in Employees.', status: 409 };
+  }
   const found = await loadModule(admin, req.body.facilityId, req.body.moduleId);
   if (found.error) return found;
   if (found.module.status !== 'active') return { error: 'This module is not active', status: 409 };
-  const rec = await loadOrCreateRecord(admin, req.body.facilityId, found.module, me.employeeId, ctx.auth.user.id);
-  if (rec.error) return { error: 'Unable to load your training record', status: 502 };
-  return { me, module: found.module, record: rec.record };
+  const rec = await loadOrCreateRecord(admin, req.body.facilityId, found.module, supervised ? employee.id : me.employeeId, supervised ? null : auth.user.id);
+  if (rec.error) return { error: 'Unable to load the training record', status: 502 };
+  let record = rec.record;
+  if (!supervised && record.supervised_by && !record.attested_at && !record.completed_at) {
+    // Started as a trainer-led session, but the employee now has their own
+    // login: carry on as self-service on their account.
+    await admin.from('training_records').update({ supervised_by: null, user_id: auth.user.id })
+      .eq('id', record.id).is('attested_at', null).is('completed_at', null);
+    const { data } = await admin.from('training_records').select('*').eq('id', record.id).single();
+    if (data) record = data;
+  }
+  if (supervised && !record.supervised_by && !record.completed_at) {
+    // First trainer to run the session owns it; nobody can complete it
+    // without the employee's signed attestation from here on.
+    await admin.from('training_records').update({ supervised_by: auth.user.id })
+      .eq('id', record.id).is('supervised_by', null).is('completed_at', null);
+    const { data } = await admin.from('training_records').select('*').eq('id', record.id).single();
+    if (data) record = data;
+  }
+  return { me, module: found.module, record, employee };
 }
 
 async function progress(ctx) {
@@ -602,6 +642,60 @@ async function feedback(ctx) {
   return res.status(200).json({ data });
 }
 
+// ---- trainer-led sessions -------------------------------------------------------
+
+async function attest(ctx) {
+  const { req, res, admin, auth, requestId } = ctx;
+  const err = validateAttest(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const c = await learnerContext(ctx);
+  if (c.error) return sendApiError(res, c.status, c.error, requestId);
+  const { record, module, employee } = c;
+  if (!namesMatch(req.body.attestedName, employee.name)) {
+    return sendApiError(res, 400, `Type the name as it appears on the roster: ${employee.name}`, requestId);
+  }
+  if (record.completed_at || record.attested_at) return sendApiError(res, 409, 'This session is already signed', requestId);
+  if (!record.video_completed_at) return sendApiError(res, 409, 'Finish the video first', requestId);
+  if ((module.quiz || []).length && !record.quiz_passed_at) return sendApiError(res, 409, 'Pass the quiz first', requestId);
+
+  const png = decodeSignaturePng(req.body.signaturePng);
+  // A fresh path per attempt, never overwritten: a request that loses the
+  // race below removes its own file and can't replace the winner's.
+  const path = `${req.body.facilityId}/${module.id}/attest-${record.id}-${randomUUID()}.png`;
+  const { error: upError } = await admin.storage.from(BUCKET).upload(path, png, { contentType: 'image/png', upsert: false });
+  if (upError) {
+    logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId: req.body.facilityId }, upError);
+    return sendApiError(res, 502, 'Unable to save the signature', requestId);
+  }
+  const { data, error } = await admin.from('training_records')
+    .update({ attested_name: req.body.attestedName.trim(), attested_at: new Date().toISOString(), attestation_path: path })
+    .eq('id', record.id).is('attested_at', null).is('completed_at', null).select('*').maybeSingle();
+  if (error || !data) {
+    await admin.storage.from(BUCKET).remove([path]);
+    if (error) return sendApiError(res, 502, 'Unable to save the attestation', requestId);
+    return sendApiError(res, 409, 'This session is already signed', requestId);
+  }
+  let saved = data;
+  if (readyToSelfComplete(data, module)) {
+    const done = await completeRecord(admin, data, module, {});
+    if (!done.error) saved = done.record;
+  }
+  return res.status(200).json({ data: saved });
+}
+
+async function attestationUrl(ctx) {
+  const { req, res, admin, requestId } = ctx;
+  const err = validateRecordAction(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await requireManage(ctx);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const { data: record } = await admin.from('training_records').select('id, facility_id, attestation_path').eq('id', req.body.recordId).maybeSingle();
+  if (!record || record.facility_id !== req.body.facilityId) return sendApiError(res, 404, 'Training record not found', requestId);
+  if (!record.attestation_path) return res.status(200).json({ data: { url: null } });
+  const { data } = await admin.storage.from(BUCKET).createSignedUrl(record.attestation_path, 600);
+  return res.status(200).json({ data: { url: data?.signedUrl || null } });
+}
+
 // ---- reviewer-link actions (no login) -------------------------------------
 
 async function loadReviewLink(admin, token) {
@@ -668,6 +762,8 @@ const AUTH_ACTIONS = {
   progress: { run: progress, limit: 2000 },
   quiz: { run: quiz, limit: 60 },
   feedback: { run: feedback, limit: 300 },
+  attest: { run: attest, limit: 120 },
+  'attestation-url': { run: attestationUrl, limit: 600 },
 };
 
 const TOKEN_ACTIONS = {

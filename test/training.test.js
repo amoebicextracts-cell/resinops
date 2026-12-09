@@ -22,6 +22,7 @@ import {
   validateReviewLinkCreate,
   validateSignoff,
   SIGNOFF_SIGNATURE_MAX_AGE_MS,
+  decodeSignaturePng, namesMatch, needsAttestation, validateAttest,
 } from '../api/_training.js';
 import {
   certificateFacts,
@@ -32,7 +33,7 @@ import {
   fmtClock, parseClock,
   quizProblems,
   reviewTokenFromPath,
-  signoffQueue,
+  signoffQueue, supervisableStaff,
   sortFeedback,
   trainingStatus,
   watchPercent,
@@ -283,4 +284,42 @@ test('parseClock reads typed video lengths', () => {
   assert.equal(parseClock('1:75'), null);
   assert.equal(parseClock('abc'), null);
   assert.equal(parseClock(''), null);
+});
+
+test('trainer-led records need the employee attestation before sign-off', () => {
+  const m = { quiz: [], requires_signoff: true };
+  const base = { video_completed_at: '2026-12-10T10:00:00Z', watched_seconds: 300 };
+  assert.equal(trainingStatus({ ...base, supervised_by: 'u1', user_id: null }, m), 'attest');
+  assert.equal(trainingStatus({ ...base, supervised_by: 'u1', user_id: null, attested_at: '2026-12-10T10:05:00Z' }, m), 'awaiting_signoff');
+  assert.equal(trainingStatus({ ...base }, m), 'awaiting_signoff');
+  assert.deepEqual(signoffQueue([{ ...base, module_id: 'm', supervised_by: 'u1', user_id: null }], [{ id: 'm', ...m }]), []);
+});
+
+test('supervisableStaff lists active staff without a login', () => {
+  const list = supervisableStaff([
+    { id: 1, name: 'Utah Perham', user_id: 'u', status: 'active' },
+    { id: 2, name: 'Mary Plano', user_id: null, status: 'active' },
+    { id: 3, name: 'Christine Gardner', user_id: null, status: 'active' },
+    { id: 4, name: 'Old Hand', user_id: null, status: 'inactive' },
+  ]);
+  assert.deepEqual(list.map(e => e.id), [3, 2]);
+});
+
+test('attestation names and signatures are checked', () => {
+  assert.equal(namesMatch('christine  gardner', 'Christine Gardner'), true);
+  assert.equal(namesMatch('Mary Plano.', 'Mary Plano'), true);
+  assert.equal(namesMatch('Mary', 'Mary Plano'), false);
+  assert.equal(namesMatch('', ''), false);
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(100)]);
+  const url = 'data:image/png;base64,' + png.toString('base64');
+  assert.ok(decodeSignaturePng(url));
+  assert.equal(decodeSignaturePng('data:image/png;base64,' + Buffer.alloc(100).toString('base64')), null);
+  assert.equal(decodeSignaturePng('data:image/jpeg;base64,' + png.toString('base64')), null);
+  assert.equal(decodeSignaturePng('data:image/png;base64,' + Buffer.concat([png, Buffer.alloc(210 * 1024)]).toString('base64')), null);
+  const ok = { facilityId: 'f', moduleId: '11111111-1111-1111-1111-111111111111', employeeId: '22222222-2222-2222-2222-222222222222', attestedName: 'Mary Plano', signaturePng: url };
+  assert.equal(validateAttest(ok), null);
+  assert.ok(validateAttest({ ...ok, signaturePng: 'x' }));
+  assert.ok(validateAttest({ ...ok, employeeId: 'nope' }));
+  assert.equal(needsAttestation({ supervised_by: 'u', user_id: null }), true);
+  assert.equal(needsAttestation({ supervised_by: 'u', user_id: null, attested_at: 'x' }), false);
 });
