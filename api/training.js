@@ -24,6 +24,7 @@
 // missed, never what the right answers are.
 // ============================================================
 
+import { randomUUID } from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
 import { authenticateRequest, requireFacilityMember } from './_auth.js';
 import { applyCors, checkRateLimit, isOriginAllowed } from './_request-security.js';
@@ -510,6 +511,14 @@ async function learnerContext(ctx) {
   const rec = await loadOrCreateRecord(admin, req.body.facilityId, found.module, supervised ? employee.id : me.employeeId, supervised ? null : auth.user.id);
   if (rec.error) return { error: 'Unable to load the training record', status: 502 };
   let record = rec.record;
+  if (!supervised && record.supervised_by && !record.attested_at && !record.completed_at) {
+    // Started as a trainer-led session, but the employee now has their own
+    // login: carry on as self-service on their account.
+    await admin.from('training_records').update({ supervised_by: null, user_id: auth.user.id })
+      .eq('id', record.id).is('attested_at', null).is('completed_at', null);
+    const { data } = await admin.from('training_records').select('*').eq('id', record.id).single();
+    if (data) record = data;
+  }
   if (supervised && !record.supervised_by && !record.completed_at) {
     // First trainer to run the session owns it; nobody can complete it
     // without the employee's signed attestation from here on.
@@ -650,8 +659,10 @@ async function attest(ctx) {
   if ((module.quiz || []).length && !record.quiz_passed_at) return sendApiError(res, 409, 'Pass the quiz first', requestId);
 
   const png = decodeSignaturePng(req.body.signaturePng);
-  const path = `${req.body.facilityId}/${module.id}/attest-${record.id}.png`;
-  const { error: upError } = await admin.storage.from(BUCKET).upload(path, png, { contentType: 'image/png', upsert: true });
+  // A fresh path per attempt, never overwritten: a request that loses the
+  // race below removes its own file and can't replace the winner's.
+  const path = `${req.body.facilityId}/${module.id}/attest-${record.id}-${randomUUID()}.png`;
+  const { error: upError } = await admin.storage.from(BUCKET).upload(path, png, { contentType: 'image/png', upsert: false });
   if (upError) {
     logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId: req.body.facilityId }, upError);
     return sendApiError(res, 502, 'Unable to save the signature', requestId);
@@ -659,8 +670,11 @@ async function attest(ctx) {
   const { data, error } = await admin.from('training_records')
     .update({ attested_name: req.body.attestedName.trim(), attested_at: new Date().toISOString(), attestation_path: path })
     .eq('id', record.id).is('attested_at', null).is('completed_at', null).select('*').maybeSingle();
-  if (error) return sendApiError(res, 502, 'Unable to save the attestation', requestId);
-  if (!data) return sendApiError(res, 409, 'This session is already signed', requestId);
+  if (error || !data) {
+    await admin.storage.from(BUCKET).remove([path]);
+    if (error) return sendApiError(res, 502, 'Unable to save the attestation', requestId);
+    return sendApiError(res, 409, 'This session is already signed', requestId);
+  }
   let saved = data;
   if (readyToSelfComplete(data, module)) {
     const done = await completeRecord(admin, data, module, {});

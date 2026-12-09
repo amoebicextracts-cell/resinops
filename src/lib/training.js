@@ -33,7 +33,7 @@ export function trainingStatus(record, module) {
 
 /** Trainer-led record still waiting for the employee's signed attestation (mirrors api/_training.js). */
 export function needsAttestation(record) {
-  return !!(record && record.supervised_by && !record.user_id && !record.attested_at);
+  return !!(record && record.supervised_by && !record.attested_at);
 }
 
 /** Staff a trainer can run a session for: active, no login of their own. */

@@ -303,7 +303,7 @@ export function validateRecordAction(body) {
 
 /** Trainer-led record still waiting for the employee's signed attestation. */
 export function needsAttestation(record) {
-  return !!(record && record.supervised_by && !record.user_id && !record.attested_at);
+  return !!(record && record.supervised_by && !record.attested_at);
 }
 
 export const SIGNOFF_SIGNATURE_MAX_AGE_MS = 15 * 60_000;

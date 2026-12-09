@@ -22,6 +22,12 @@
 --      attested_at       when they signed
 --      attestation_path  their drawn signature (PNG) in training-media
 --
+-- 4. Audit history follows the same walls. audit_logs holds full copies of
+--    changed rows and was readable by every facility member, which undid
+--    any section set to 'none' (e.g. the employee roster). A member now
+--    reads audit rows only for tables they can view, and training history
+--    only if they are a trainer.
+--
 -- Not applied automatically; review and run it through the disposable
 -- database job (or `supabase test db`) first.
 
@@ -101,5 +107,18 @@ alter table public.training_records
 update storage.buckets
    set allowed_mime_types = array['video/mp4', 'video/webm', 'text/vtt', 'image/png']
  where id = 'training-media';
+
+-- 4. Audit history ----------------------------------------------------------------
+
+drop policy if exists audit_logs_select_member on public.audit_logs;
+create policy audit_logs_select_member on public.audit_logs for select to authenticated
+  using (
+    private.is_facility_member(facility_id)
+    and (
+      not exists (select 1 from public.table_scopes s where s.table_name = audit_logs.table_name)
+      or private.can_view_facility(facility_id, audit_logs.table_name)
+    )
+    and (audit_logs.table_name not like 'training\_%' or private.training_is_trainer(facility_id))
+  );
 
 commit;

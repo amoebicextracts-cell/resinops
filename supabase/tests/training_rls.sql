@@ -1,7 +1,7 @@
 begin;
 
 create extension if not exists pgtap with schema extensions;
-select plan(37);
+select plan(40);
 
 insert into auth.users (
   id, instance_id, aud, role, email, encrypted_password,
@@ -157,6 +157,7 @@ select throws_ok(
 select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access', 'learn', 'a member is a learner');
 select is((select count(*) from public.training_records), 1::bigint, 'a learner sees only their own training records');
 select is((select count(*) from public.training_feedback), 0::bigint, 'a learner sees only feedback they wrote');
+select is((select count(*) from public.audit_logs where table_name like 'training\_%'), 0::bigint, 'a learner cannot read training audit history');
 select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'employee_id', 'e6000000-0000-0000-0000-000000000001', 'training_me returns the caller''s linked employee');
 select throws_ok($$select * from public.training_quiz_keys$$, '42501', null, 'a learner cannot read the quiz answers');
 select is((select count(*) from public.training_review_links), 0::bigint, 'a learner cannot list review links');
@@ -170,6 +171,7 @@ select set_config('request.jwt.claim.sub', '16000000-0000-0000-0000-000000000001
 select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access', 'manage', 'an owner is a trainer');
 select is((select count(*) from public.training_review_links), 1::bigint, 'a trainer lists their facility''s review links');
 select is((select count(*) from public.training_modules where status = 'draft'), 1::bigint, 'a trainer can read draft modules');
+select ok((select count(*) from public.audit_logs where table_name = 'training_records') > 0, 'a trainer can read training audit history');
 
 -- Manager with People & Labor switched off.
 select set_config('request.jwt.claim.sub', '46000000-0000-0000-0000-000000000004', true);
@@ -179,6 +181,7 @@ select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access
 select set_config('request.jwt.claim.sub', '56000000-0000-0000-0000-000000000005', true);
 select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access', 'learn', 'People & Labor set to none does not block Training');
 select is((select count(*) from public.employees), 0::bigint, 'with People & Labor set to none the employee roster stays hidden');
+select is((select count(*) from public.audit_logs where table_name = 'employees'), 0::bigint, 'nor can the roster be read through audit history');
 
 -- Owner B sees nothing of facility A.
 select set_config('request.jwt.claim.sub', '26000000-0000-0000-0000-000000000002', true);

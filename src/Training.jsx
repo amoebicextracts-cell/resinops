@@ -19,7 +19,7 @@ import SignToConfirmModal from "./SignToConfirmModal.jsx";
 import { authenticatedApiFetch, formatApiError } from "./lib/api";
 import { supabase, isSupabaseEnabled, getCurrentFacility } from "./lib/supabase";
 import {
-  STATUS_LABEL, STATUS_PILL, trainingStatus, fmtClock, parseClock, watchPercent, supervisableStaff, dueState, signoffQueue,
+  STATUS_LABEL, STATUS_PILL, trainingStatus, fmtClock, parseClock, watchPercent, supervisableStaff, needsAttestation, dueState, signoffQueue,
   feedbackSummary, sortFeedback, blankQuestion, quizProblems, cleanQuestions,
   certificateFacts, certificateFileName, drawCertificate, csvCell,
 } from "./lib/training";
@@ -210,6 +210,13 @@ function LearnModule({ ctx, moduleId, onBack, employee = null }) {
   // whose completion failed earlier): a progress report retries it.
   const needsRetry = !!(module && record && record.video_completed_at && !record.completed_at && !module.requires_signoff
     && (!(module.quiz || []).length || record.quiz_passed_at));
+  // A trainer-led record the employee now opens on their own login: one
+  // progress report converts it to self-service (the API does the switch).
+  const needsConvert = !employee && needsAttestation(record) && !record?.completed_at;
+  useEffect(() => {
+    if (needsConvert) sendProgress(record.watched_seconds);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [needsConvert]);
   useEffect(() => {
     if (needsRetry) sendProgress(record.watched_seconds);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -855,10 +862,13 @@ function RecordsTab({ ctx }) {
     if (!r.attestation_path) return null;
     try {
       const { url } = await api({ action: "attestation-url", recordId: r.id }, "Could not load the signature");
-      if (!url) return null;
+      if (!url) throw new Error("missing");
       const blob = await (await fetch(url)).blob();
       return await new Promise((resolve, reject) => { const fr = new FileReader(); fr.onload = () => resolve(fr.result); fr.onerror = reject; fr.readAsDataURL(blob); });
-    } catch { return null; }
+    } catch {
+      // Never export a trainer-led certificate without the employee's signature.
+      throw new Error(`couldn't load ${emp.get(r.employee_id)?.name || "the employee"}'s signature. Try again.`);
+    }
   }
   async function certPdf(records) {
     const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "letter" });
