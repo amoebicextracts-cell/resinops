@@ -61,6 +61,7 @@ export function validateCreateUploadPayload(body) {
   if (mimeType !== undefined && mimeType !== null && mimeType !== '' && !ALLOWED_MIME_TYPES.has(mimeType)) return 'File type not allowed (PDF, PNG, JPEG, CSV, Markdown or text)';
   if (fileSize !== undefined && fileSize !== null && (typeof fileSize !== 'number' || fileSize <= 0 || fileSize > MAX_FILE_BYTES)) return 'fileSize must be between 1 byte and 25 MB';
   if (effectiveDate !== undefined && effectiveDate !== null && effectiveDate !== '' && (typeof effectiveDate !== 'string' || !DATE_RE.test(effectiveDate))) return 'effectiveDate must be YYYY-MM-DD';
+  if (body.asDraft !== undefined && typeof body.asDraft !== 'boolean') return 'asDraft must be true or false';
   return null;
 }
 
@@ -68,5 +69,31 @@ export function validateVersionActionPayload(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return 'Invalid request body';
   if (!isNonEmptyString(body.facilityId)) return 'facilityId is required';
   if (!isUuid(body.versionId)) return 'versionId must be a UUID';
+  return null;
+}
+
+// How long a draft-approval e-signature stays usable: the approver signs,
+// then the browser immediately calls 'approve'. A stale signature (signed
+// and parked) must not approve anything later.
+export const APPROVAL_SIGNATURE_MAX_AGE_MS = 15 * 60_000;
+
+export function validateApprovePayload(body) {
+  const base = validateVersionActionPayload(body);
+  if (base) return base;
+  if (!isUuid(body.signatureId)) return 'signatureId must be a UUID';
+  const { effectiveDate } = body;
+  if (effectiveDate !== undefined && effectiveDate !== null && effectiveDate !== '' && (typeof effectiveDate !== 'string' || !DATE_RE.test(effectiveDate))) return 'effectiveDate must be YYYY-MM-DD';
+  return null;
+}
+
+/** Problems with a signature record offered as an approval, or null. */
+export function checkApprovalSignature(record, { facilityId, versionId, userId, sha256, now = Date.now() }) {
+  if (!record) return 'Signature not found';
+  if (record.facility_id !== facilityId) return 'Signature belongs to another facility';
+  if (record.document_type !== 'controlled_document' || record.document_id !== versionId) return 'Signature is for a different document';
+  if (record.signed_by !== userId) return 'Only the signer can use this signature to approve';
+  if (!sha256 || !String(record.document_label || '').includes(sha256)) return 'Signature does not match this file';
+  const signedAt = Date.parse(record.signed_at);
+  if (!Number.isFinite(signedAt) || now - signedAt > APPROVAL_SIGNATURE_MAX_AGE_MS || signedAt - now > 60_000) return 'Signature has expired. Sign again.';
   return null;
 }
