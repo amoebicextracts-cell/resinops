@@ -19,7 +19,18 @@
 //
 //   POST { action: 'get-url', facilityId, versionId }
 //     Any facility member. Mints a 5-minute signed download URL for any
-//     version, current or superseded.
+//     version: draft, current or superseded.
+//
+//   Drafts: send asDraft: true with 'create-upload-url'. 'confirm' then
+//   makes the version a 'draft' (hashed, downloadable, NOT in force) instead
+//   of 'current' (confirm_controlled_document_draft).
+//
+//   POST { action: 'approve', facilityId, versionId, signatureId, effectiveDate }
+//     Editor only. The approver first e-signs via api/sign-document.js
+//     (documentType 'controlled_document', documentId = versionId, label
+//     quoting the draft's SHA-256), then sends that signature here. The
+//     signature is checked here and again in the database
+//     (approve_controlled_document_draft), which makes the draft current.
 //
 // Same security model as the resinex-* and sign-document functions: the
 // bucket has no client policy and every read/write is re-authorized here.
@@ -34,6 +45,8 @@ import { applyCors, checkRateLimit, isOriginAllowed } from './_request-security.
 import { initializeApiRequest, logApiError, sendApiError } from './_observability.js';
 import {
   buildStoragePath,
+  checkApprovalSignature,
+  validateApprovePayload,
   validateCreateUploadPayload,
   validateVersionActionPayload,
 } from './_controlled-documents.js';
@@ -60,7 +73,7 @@ async function requireDocumentAccess(auth, facilityId, need) {
 async function createUploadUrl({ req, res, auth, admin, requestId }) {
   const validationError = validateCreateUploadPayload(req.body);
   if (validationError) return sendApiError(res, 400, validationError, requestId);
-  const { facilityId, newDocument, versionLabel, changelog, fileName, mimeType, effectiveDate } = req.body;
+  const { facilityId, newDocument, versionLabel, changelog, fileName, mimeType, effectiveDate, asDraft } = req.body;
   let { documentId } = req.body;
 
   const authz = await requireFacilityMember(auth, facilityId);
@@ -120,6 +133,7 @@ async function createUploadUrl({ req, res, auth, admin, requestId }) {
       mime_type: mimeType || null,
       uploaded_by: auth.user.id,
       status: 'pending',
+      intended_status: asDraft ? 'draft' : 'current',
     })
     .select('id')
     .single();
@@ -154,7 +168,7 @@ async function createUploadUrl({ req, res, auth, admin, requestId }) {
 async function loadVersion(admin, versionId) {
   return admin
     .from('controlled_document_versions')
-    .select('id, facility_id, document_id, status, storage_path')
+    .select('id, facility_id, document_id, status, intended_status, storage_path, sha256')
     .eq('id', versionId)
     .maybeSingle();
 }
@@ -180,11 +194,16 @@ async function confirmVersion({ req, res, auth, admin, requestId }) {
   const bytes = Buffer.from(await blob.arrayBuffer());
   const sha256 = createHash('sha256').update(bytes).digest('hex');
 
-  const { data: promoted, error: promoteError } = await admin.rpc('promote_controlled_document_version', {
+  // The upload's intended status was fixed when it started; confirm can't change it.
+  const fn = version.intended_status === 'draft' ? 'confirm_controlled_document_draft' : 'promote_controlled_document_version';
+  const { data: promoted, error: promoteError } = await admin.rpc(fn, {
     p_version_id: versionId,
     p_file_size: bytes.length,
     p_sha256: sha256,
   });
+  if (promoteError?.message?.includes('must be a higher version')) {
+    return sendApiError(res, 409, 'A draft must have a higher version number than the current version.', requestId);
+  }
   if (promoteError) {
     logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, promoteError);
     return sendApiError(res, 502, 'Unable to confirm the version', requestId);
@@ -215,10 +234,53 @@ async function getVersionUrl({ req, res, auth, admin, requestId }) {
   return res.status(200).json({ data: { url: signed.signedUrl } });
 }
 
+async function approveDraft({ req, res, auth, admin, requestId }) {
+  const validationError = validateApprovePayload(req.body);
+  if (validationError) return sendApiError(res, 400, validationError, requestId);
+  const { facilityId, versionId, signatureId, effectiveDate } = req.body;
+
+  const authz = await requireFacilityMember(auth, facilityId);
+  if (authz.error) return sendApiError(res, authz.status, authz.error, requestId);
+  const scoped = await requireDocumentAccess(auth, facilityId, 'edit');
+  if (scoped.error) return sendApiError(res, scoped.status, scoped.error, requestId);
+
+  const { data: version, error } = await loadVersion(admin, versionId);
+  if (error) return sendApiError(res, 502, 'Unable to look up the version', requestId);
+  if (!version || version.facility_id !== facilityId) return sendApiError(res, 404, 'Version not found', requestId);
+  if (version.status !== 'draft') return sendApiError(res, 409, 'Only a draft can be approved', requestId);
+
+  const { data: doc, error: docError } = await admin
+    .from('controlled_documents').select('status').eq('id', version.document_id).maybeSingle();
+  if (docError || !doc) return sendApiError(res, 502, 'Unable to look up the document', requestId);
+  if (doc.status === 'retired') return sendApiError(res, 409, 'This document is retired. Reactivate it before approving a version.', requestId);
+
+  const { data: signature, error: sigError } = await admin
+    .from('signature_records')
+    .select('id, facility_id, signed_by, document_type, document_id, document_label, signed_at')
+    .eq('id', signatureId)
+    .maybeSingle();
+  if (sigError) return sendApiError(res, 502, 'Unable to look up the signature', requestId);
+  const sigProblem = checkApprovalSignature(signature, { facilityId, versionId, userId: auth.user.id, sha256: version.sha256 });
+  if (sigProblem) return sendApiError(res, 403, sigProblem, requestId);
+
+  const { data: approved, error: approveError } = await admin.rpc('approve_controlled_document_draft', {
+    p_version_id: versionId,
+    p_approved_by: auth.user.id,
+    p_signature_id: signatureId,
+    p_effective_date: effectiveDate || null,
+  });
+  if (approveError) {
+    logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, approveError);
+    return sendApiError(res, 502, 'Unable to approve the draft', requestId);
+  }
+  return res.status(200).json({ data: approved });
+}
+
 const ACTIONS = {
   'create-upload-url': { run: createUploadUrl, limit: 60 },
   confirm: { run: confirmVersion, limit: 60 },
   'get-url': { run: getVersionUrl, limit: 240 },
+  approve: { run: approveDraft, limit: 30 },
 };
 
 export default async function handler(req, res) {

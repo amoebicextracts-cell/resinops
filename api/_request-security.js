@@ -101,7 +101,7 @@ export function validateErrorReportPayload(body) {
   return null;
 }
 
-const SIGN_DOCUMENT_TYPES = new Set(['batch_record', 'sop', 'deviation', 'training_signoff']);
+const SIGN_DOCUMENT_TYPES = new Set(['batch_record', 'sop', 'deviation', 'controlled_document', 'training_signoff']);
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
 // Every real caller passes a crypto.randomUUID() row id here (sopId, devId,
 // batch.id) -- documentId is never DB-verified before being interpolated

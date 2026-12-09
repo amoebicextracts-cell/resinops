@@ -17,6 +17,7 @@ test('validateSignDocumentPayload accepts a well-formed payload for each documen
   assert.equal(validateSignDocumentPayload(validPayload), null);
   assert.equal(validateSignDocumentPayload({ ...validPayload, documentType: 'sop' }), null);
   assert.equal(validateSignDocumentPayload({ ...validPayload, documentType: 'deviation' }), null);
+  assert.equal(validateSignDocumentPayload({ ...validPayload, documentType: 'controlled_document' }), null);
 });
 
 test('validateSignDocumentPayload rejects an unknown documentType', () => {

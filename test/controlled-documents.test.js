@@ -2,15 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  APPROVAL_SIGNATURE_MAX_AGE_MS,
   buildStoragePath,
+  checkApprovalSignature,
   sanitizeFileName,
+  validateApprovePayload,
   validateCreateUploadPayload,
   validateVersionActionPayload,
 } from '../api/_controlled-documents.js';
 import {
+  approvalSignatureLabel,
   compareVersionLabels,
+  draftLabelProblem,
   groupDocuments,
+  nextDraftLabel,
   nextVersionLabel,
+  versionSummary,
   visibleVersions,
 } from '../src/lib/documentControl.js';
 
@@ -121,4 +128,75 @@ test('documents group by category with search and retired filters', () => {
   assert.equal(groupDocuments(docs, versions, { showRetired: true }).length, 3);
   assert.deepEqual(groupDocuments(docs, versions, { search: 'raz' }).map(g => g.category), ['rd_record']);
   assert.deepEqual(groupDocuments(docs, versions, { category: 'batch_record' }).map(g => g.docs.length), [1]);
+});
+
+// ---- Drafts and signed approval ----
+
+const SIG_ID = '9b2d6e1c-1f6a-4c3e-8a7b-2d4c6e8f0a1b';
+const USER_ID = '7c9e6679-7425-40de-944b-e07fc1f90ae7';
+const SHA = 'ab'.repeat(32);
+
+test('create-upload accepts asDraft only as a boolean', () => {
+  assert.equal(validateCreateUploadPayload({ ...newVersion, asDraft: true }), null);
+  assert.equal(validateCreateUploadPayload({ ...newVersion, asDraft: false }), null);
+  assert.match(validateCreateUploadPayload({ ...newVersion, asDraft: 'yes' }), /asDraft/);
+  for (const ok of ['0.1', '0.3']) assert.equal(validateCreateUploadPayload({ ...newVersion, versionLabel: ok, asDraft: true }), null, ok);
+});
+
+test('approve needs a version, a signature id and an optional valid date', () => {
+  const body = { facilityId: 'facility-1', versionId: VER_ID, signatureId: SIG_ID };
+  assert.equal(validateApprovePayload(body), null);
+  assert.equal(validateApprovePayload({ ...body, effectiveDate: '2026-12-15' }), null);
+  assert.match(validateApprovePayload({ ...body, signatureId: 'nope' }), /signatureId/);
+  assert.match(validateApprovePayload({ ...body, versionId: 'nope' }), /versionId/);
+  assert.match(validateApprovePayload({ ...body, effectiveDate: '12/15/2026' }), /effectiveDate/);
+});
+
+test("an approval signature must be the caller's, for this version, quoting this file, and fresh", () => {
+  const now = Date.parse('2026-12-08T15:00:00Z');
+  const record = {
+    id: SIG_ID, facility_id: 'facility-1', signed_by: USER_ID, document_type: 'controlled_document', document_id: VER_ID,
+    document_label: approvalSignatureLabel({ docKey: 'GCC-NY-PKG-VAPE-001', title: 'Vape Packaging', versionLabel: '1.0', sha256: SHA }),
+    signed_at: '2026-12-08T14:58:00Z',
+  };
+  const ctx = { facilityId: 'facility-1', versionId: VER_ID, userId: USER_ID, sha256: SHA, now };
+  assert.equal(checkApprovalSignature(record, ctx), null);
+  assert.match(checkApprovalSignature(null, ctx), /not found/);
+  assert.match(checkApprovalSignature({ ...record, facility_id: 'other' }, ctx), /facility/);
+  assert.match(checkApprovalSignature({ ...record, document_type: 'sop' }, ctx), /different document/);
+  assert.match(checkApprovalSignature({ ...record, document_id: DOC_ID }, ctx), /different document/);
+  assert.match(checkApprovalSignature({ ...record, signed_by: 'someone-else' }, ctx), /signer/);
+  assert.match(checkApprovalSignature(record, { ...ctx, sha256: 'cd'.repeat(32) }), /file/);
+  assert.match(checkApprovalSignature(record, { ...ctx, sha256: null }), /file/);
+  assert.match(checkApprovalSignature(record, { ...ctx, now: Date.parse(record.signed_at) + APPROVAL_SIGNATURE_MAX_AGE_MS + 1 }), /expired/);
+});
+
+test('the signed label quotes the full file hash', () => {
+  const label = approvalSignatureLabel({ docKey: 'K', title: 'T', versionLabel: '0.3', sha256: SHA });
+  assert.ok(label.includes(SHA));
+  assert.ok(label.length < 500);
+});
+
+test('drafts show in the list summary and can only sit above the current version', () => {
+  const versions = [
+    { id: 'a', document_id: 'd', version_label: '1.0', status: 'current' },
+    { id: 'b', document_id: 'd', version_label: '1.1', status: 'draft' },
+    { id: 'c', document_id: 'd', version_label: '0.3', status: 'superseded' },
+  ];
+  const [group] = groupDocuments([{ id: 'd', doc_key: 'K', title: 'T', category: 'sop', status: 'active' }], versions);
+  assert.equal(group.docs[0].draft.id, 'b');
+  assert.equal(versionSummary(group.docs[0]), 'v1.0 · draft v1.1');
+  assert.equal(versionSummary({ current: null, draft: { version_label: '0.3' } }), 'draft v0.3');
+  assert.equal(versionSummary({}), 'v—');
+  assert.equal(draftLabelProblem('1.1', versions), null);
+  assert.match(draftLabelProblem('1.0', versions), /higher/);
+  assert.match(draftLabelProblem('0.9', versions), /higher/);
+  assert.equal(draftLabelProblem('0.3', []), null);
+  assert.deepEqual(visibleVersions(versions, 'd').map(v => v.id), ['b', 'a', 'c']);
+});
+
+test('a brand-new draft starts at 0.1; later drafts take the next minor', () => {
+  assert.equal(nextDraftLabel([]), '0.1');
+  assert.equal(nextDraftLabel(['0.1', '0.2']), '0.3');
+  assert.equal(nextDraftLabel(['1.0']), '1.1');
 });
