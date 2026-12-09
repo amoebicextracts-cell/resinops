@@ -374,19 +374,22 @@ function ModuleEditor({ ctx, moduleId, onClose }) {
   async function upload(kind) {
     const file = (kind === "video" ? videoRef : capRef).current?.files?.[0];
     if (!file) { setErr("Choose a file first."); return; }
+    // Know the video's length before creating anything, so a failed
+    // detection never leaves a half-made module behind.
+    let durationSeconds;
+    if (kind === "video") {
+      durationSeconds = (await videoDuration(file)) ?? parseClock(manualLength);
+      if (!durationSeconds) {
+        setNeedLength(true);
+        setErr("This browser couldn't read the video's length. Enter it below (for example 12:34) and upload again.");
+        return;
+      }
+    }
     let id = moduleId;
     if (!id) { const saved = await save(); if (!saved) return; id = saved.id; }
     setBusy(kind); setErr("");
     try {
       const mimeType = kind === "video" ? (file.type || "video/mp4") : "text/vtt";
-      let durationSeconds;
-      if (kind === "video") {
-        durationSeconds = (await videoDuration(file)) ?? parseClock(manualLength);
-        if (!durationSeconds) {
-          setNeedLength(true);
-          throw new Error("This browser couldn't read the video's length. Enter it below (for example 12:34) and upload again.");
-        }
-      }
       const start = await api({ action: "media-upload-url", moduleId: id, kind, fileName: file.name, mimeType, fileSize: file.size }, "Could not start the upload");
       const { error } = await supabase.storage.from("training-media").uploadToSignedUrl(start.path, start.token, file, { contentType: mimeType });
       if (error) throw new Error("Upload failed: " + error.message);
@@ -443,7 +446,7 @@ function ModuleEditor({ ctx, moduleId, onClose }) {
           {existing?.captions_path ? " · captions attached" : ""}
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 6 }}>
-          <input ref={videoRef} type="file" accept="video/mp4,video/webm" disabled={!!busy} />
+          <input ref={videoRef} type="file" accept="video/mp4,video/webm" disabled={!!busy} onChange={() => { setManualLength(""); setNeedLength(false); }} />
           <button className="tr-btn tr-secondary" disabled={!!busy} onClick={() => upload("video")}>{busy === "video" ? "Uploading…" : existing?.video_path ? "Replace video" : "Upload video"}</button>
         </div>
         {needLength && (
