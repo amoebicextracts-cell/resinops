@@ -388,7 +388,7 @@ function ModuleEditor({ ctx, moduleId, onClose }) {
       }
     }
     let id = moduleId;
-    if (!id) { const saved = await save(); if (!saved) return; id = saved.id; }
+    if (!id) { const saved = await save(); if (!saved) { setBusy(""); return; } id = saved.id; }
     setBusy(kind); setErr("");
     try {
       const mimeType = kind === "video" ? (file.type || "video/mp4") : "text/vtt";
