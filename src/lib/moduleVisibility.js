@@ -41,6 +41,13 @@ const SECTION_TO_SCOPE = {
   "Facility": "facility",
 };
 
+// Modules whose data lives in a different scope than their sidebar section.
+// Training sits under People & Labor in the menu but has its own 'training'
+// scope, so staff can take training without seeing the employee roster.
+const MODULE_SCOPE = {
+  training: "training",
+};
+
 const EDIT_ROLES = new Set(["owner", "admin", "manager", "member"]);
 const VIEW_ROLES = new Set(["owner", "admin", "manager", "member", "viewer"]);
 
@@ -62,7 +69,7 @@ export function isModuleVisible(mod, productTier, overrides, scopeRoles, globalR
   if (globalRole === "owner" || globalRole === "admin") return true;
 
   const section = MODULE_SECTION[mod.id];
-  const scope = section && SECTION_TO_SCOPE[section];
+  const scope = MODULE_SCOPE[mod.id] || (section && SECTION_TO_SCOPE[section]);
   if (scope) {
     // An explicit 'none' override must win even though it's falsy-adjacent
     // — don't let it fall through to the global-role fallback.

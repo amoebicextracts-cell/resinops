@@ -60,7 +60,7 @@ const QB_ACCOUNT_FIELDS = [
 // table_scopes values — keep in sync if a scope is ever added/renamed there.
 const PERMISSION_SCOPES = [
   ["cultivation","Cultivation"],["processing","Processing"],["compliance","Compliance"],
-  ["people_labor","People & Labor"],["business","Business"],["facility","Facility"],
+  ["people_labor","People & Labor"],["training","Training"],["business","Business"],["facility","Facility"],
 ];
 const ROLE_OPTIONS = [FACILITY_ROLES.VIEWER, FACILITY_ROLES.MEMBER, FACILITY_ROLES.MANAGER, FACILITY_ROLES.ADMIN];
 // Scope overrides can additionally be "none" — no access to that section at

@@ -6,6 +6,7 @@ export const STATUS_LABEL = {
   not_started: 'Not started',
   watching: 'Watching',
   quiz: 'Quiz to take',
+  attest: 'Employee signature needed',
   awaiting_signoff: 'Awaiting hands-on sign-off',
   complete: 'Complete',
 };
@@ -14,6 +15,7 @@ export const STATUS_PILL = {
   not_started: 'tr-pill-grey',
   watching: 'tr-pill-amber',
   quiz: 'tr-pill-amber',
+  attest: 'tr-pill-amber',
   awaiting_signoff: 'tr-pill-blue',
   complete: 'tr-pill-green',
 };
@@ -25,7 +27,20 @@ export function trainingStatus(record, module) {
   if (!record.video_completed_at) return record.watched_seconds > 0 ? 'watching' : 'not_started';
   const hasQuiz = (module?.quiz || []).length > 0;
   if (hasQuiz && !record.quiz_passed_at) return 'quiz';
+  if (needsAttestation(record)) return 'attest';
   return 'awaiting_signoff';
+}
+
+/** Trainer-led record still waiting for the employee's signed attestation (mirrors api/_training.js). */
+export function needsAttestation(record) {
+  return !!(record && record.supervised_by && !record.user_id && !record.attested_at);
+}
+
+/** Staff a trainer can run a session for: active, no login of their own. */
+export function supervisableStaff(employees) {
+  return (employees || [])
+    .filter(e => !e.user_id && e.status !== 'inactive' && e.status !== 'terminated')
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
 }
 
 /** 75 -> "1:15", 3725 -> "1:02:05". */
@@ -159,6 +174,9 @@ export function certificateFacts({ record, module, employee, document }) {
     watched: fmtLong(record.video_completed_at),
     quiz: (module.quiz || []).length ? `${record.quiz_score}% (pass mark ${module.pass_mark}%, ${record.quiz_attempts} attempt${record.quiz_attempts === 1 ? '' : 's'})` : 'No quiz for this module',
     signoff: record.signoff_at ? `${record.signoff_name || 'Trainer'} on ${fmtLong(record.signoff_at)} (password-verified e-signature)` : 'Not required for this module',
+    session: record.supervised_by
+      ? `Trainer-led session. Employee signed the attestation as "${record.attested_name || ''}" on ${fmtLong(record.attested_at)}.`
+      : null,
     certificateCode: record.certificate_code,
   };
 }
@@ -188,6 +206,11 @@ export function drawCertificate(pdf, facts, facilityName) {
   row('Video watched:', facts.watched);
   row('Quiz:', facts.quiz);
   row('Hands-on sign-off:', facts.signoff);
+  if (facts.session) row('Session:', facts.session);
+  if (facts.attestationImage) {
+    pdf.setFont('helvetica', 'bold'); pdf.setFontSize(10); pdf.text('Employee signature:', 40, y + 6);
+    try { pdf.addImage(facts.attestationImage, 'PNG', 95, y, 54, 16); } catch { /* unreadable image: the text line above still records it */ }
+  }
   pdf.setFont('helvetica', 'bold'); pdf.setFontSize(11);
   pdf.text(`Certificate ${facts.certificateCode}`, W / 2, H - 30, { align: 'center' });
   pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8);

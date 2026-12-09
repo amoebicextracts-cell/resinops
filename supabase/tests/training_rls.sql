@@ -1,7 +1,7 @@
 begin;
 
 create extension if not exists pgtap with schema extensions;
-select plan(32);
+select plan(37);
 
 insert into auth.users (
   id, instance_id, aud, role, email, encrypted_password,
@@ -10,7 +10,8 @@ insert into auth.users (
   ('16000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'tr-owner-a@resinops.test', '', now(), '{}', '{}', now(), now()),
   ('26000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'tr-owner-b@resinops.test', '', now(), '{}', '{}', now(), now()),
   ('36000000-0000-0000-0000-000000000003', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'tr-member-a@resinops.test', '', now(), '{}', '{}', now(), now()),
-  ('46000000-0000-0000-0000-000000000004', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'tr-scoped-a@resinops.test', '', now(), '{}', '{}', now(), now());
+  ('46000000-0000-0000-0000-000000000004', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'tr-scoped-a@resinops.test', '', now(), '{}', '{}', now(), now()),
+  ('56000000-0000-0000-0000-000000000005', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'tr-floor-a@resinops.test', '', now(), '{}', '{}', now(), now());
 
 insert into public.facilities (id, facility_name, created_by) values
   ('c6000000-0000-0000-0000-000000000001', 'TR Facility A', '16000000-0000-0000-0000-000000000001'),
@@ -20,9 +21,12 @@ insert into public.facility_members (facility_id, user_id, role, accepted_at) va
   ('c6000000-0000-0000-0000-000000000001', '16000000-0000-0000-0000-000000000001', 'owner', now()),
   ('c6000000-0000-0000-0000-000000000001', '36000000-0000-0000-0000-000000000003', 'member', now()),
   ('d6000000-0000-0000-0000-000000000002', '26000000-0000-0000-0000-000000000002', 'owner', now());
--- A manager whose People & Labor section is switched off.
+-- A manager whose Training section is switched off.
 insert into public.facility_members (facility_id, user_id, role, scope_roles, accepted_at)
-values ('c6000000-0000-0000-0000-000000000001', '46000000-0000-0000-0000-000000000004', 'manager', '{"people_labor": "none"}', now());
+values ('c6000000-0000-0000-0000-000000000001', '46000000-0000-0000-0000-000000000004', 'manager', '{"training": "none"}', now());
+-- Floor staff: Training yes, People & Labor (the roster) walled off.
+insert into public.facility_members (facility_id, user_id, role, scope_roles, accepted_at)
+values ('c6000000-0000-0000-0000-000000000001', '56000000-0000-0000-0000-000000000005', 'member', '{"people_labor": "none"}', now());
 
 insert into public.employees (id, facility_id, name, user_id) values
   ('e6000000-0000-0000-0000-000000000001', 'c6000000-0000-0000-0000-000000000001', 'Member A', '36000000-0000-0000-0000-000000000003'),
@@ -30,6 +34,7 @@ insert into public.employees (id, facility_id, name, user_id) values
   ('f6000000-0000-0000-0000-000000000003', 'd6000000-0000-0000-0000-000000000002', 'Staff B', null);
 
 select ok(not has_table_privilege('authenticated', 'public.training_quiz_keys', 'SELECT'), 'clients have no access to quiz answers');
+select is((select scope from public.table_scopes where table_name = 'training_records'), 'training', 'training has its own permission scope');
 select ok(not has_table_privilege('authenticated', 'public.training_records', 'UPDATE'), 'clients cannot write training records');
 select ok(has_table_privilege('service_role', 'public.training_records', 'UPDATE'), 'the service-role API can write training records');
 
@@ -150,6 +155,8 @@ select throws_ok(
   '42501', null, 'clients cannot record quiz attempts directly'
 );
 select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access', 'learn', 'a member is a learner');
+select is((select count(*) from public.training_records), 1::bigint, 'a learner sees only their own training records');
+select is((select count(*) from public.training_feedback), 0::bigint, 'a learner sees only feedback they wrote');
 select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'employee_id', 'e6000000-0000-0000-0000-000000000001', 'training_me returns the caller''s linked employee');
 select throws_ok($$select * from public.training_quiz_keys$$, '42501', null, 'a learner cannot read the quiz answers');
 select is((select count(*) from public.training_review_links), 0::bigint, 'a learner cannot list review links');
@@ -166,7 +173,12 @@ select is((select count(*) from public.training_modules where status = 'draft'),
 
 -- Manager with People & Labor switched off.
 select set_config('request.jwt.claim.sub', '46000000-0000-0000-0000-000000000004', true);
-select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access', 'none', 'a People & Labor override of none blocks Training');
+select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access', 'none', 'a Training override of none blocks Training');
+
+-- Floor staff with the roster walled off can still train.
+select set_config('request.jwt.claim.sub', '56000000-0000-0000-0000-000000000005', true);
+select is(public.training_me('c6000000-0000-0000-0000-000000000001') ->> 'access', 'learn', 'People & Labor set to none does not block Training');
+select is((select count(*) from public.employees), 0::bigint, 'with People & Labor set to none the employee roster stays hidden');
 
 -- Owner B sees nothing of facility A.
 select set_config('request.jwt.claim.sub', '26000000-0000-0000-0000-000000000002', true);

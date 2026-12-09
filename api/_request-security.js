@@ -75,7 +75,7 @@ const FACILITY_ROLES = new Set(['owner', 'admin', 'manager', 'member', 'viewer']
 // scope) — unlike the global `role`, which must always be one of the 5 real
 // facility roles.
 const SCOPE_ROLE_VALUES = new Set([...FACILITY_ROLES, 'none']);
-const PERMISSION_SCOPES = new Set(['cultivation', 'processing', 'compliance', 'people_labor', 'business', 'facility']);
+const PERMISSION_SCOPES = new Set(['cultivation', 'processing', 'compliance', 'people_labor', 'business', 'facility', 'training']);
 
 export function validateInvitePayload(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return 'Invalid request body';

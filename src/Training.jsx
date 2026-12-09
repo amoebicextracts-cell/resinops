@@ -19,7 +19,7 @@ import SignToConfirmModal from "./SignToConfirmModal.jsx";
 import { authenticatedApiFetch, formatApiError } from "./lib/api";
 import { supabase, isSupabaseEnabled, getCurrentFacility } from "./lib/supabase";
 import {
-  STATUS_LABEL, STATUS_PILL, trainingStatus, fmtClock, parseClock, watchPercent, dueState, signoffQueue,
+  STATUS_LABEL, STATUS_PILL, trainingStatus, fmtClock, parseClock, watchPercent, supervisableStaff, dueState, signoffQueue,
   feedbackSummary, sortFeedback, blankQuestion, quizProblems, cleanQuestions,
   certificateFacts, certificateFileName, drawCertificate, csvCell,
 } from "./lib/training";
@@ -111,7 +111,7 @@ export default function Training() {
   const queue = signoffQueue(data.records, data.modules);
   const openFeedback = data.feedback.filter(f => f.status === "open").length;
   const tabs = [["mine", "🎓 My training"]];
-  if (manage) tabs.push(["modules", "🎬 Modules"], ["signoffs", `✍ Sign-offs${queue.length ? ` (${queue.length})` : ""}`], ["feedback", `💬 Feedback${openFeedback ? ` (${openFeedback})` : ""}`], ["records", "📜 Records & certificates"]);
+  if (manage) tabs.push(["session", "▶ Trainer-led session"], ["modules", "🎬 Modules"], ["signoffs", `✍ Sign-offs${queue.length ? ` (${queue.length})` : ""}`], ["feedback", `💬 Feedback${openFeedback ? ` (${openFeedback})` : ""}`], ["records", "📜 Records & certificates"]);
 
   const ctx = { me, manage, data, reload, setErr, facilityName };
 
@@ -126,6 +126,7 @@ export default function Training() {
         {tabs.map(([v, l]) => <button key={v} className={"tr-tab" + (tab === v ? " active" : "")} onClick={() => { setTab(v); setOpenModuleId(null); setErr(""); }}>{l}</button>)}
       </div>
       {err && <div style={{ fontSize: 12, color: "var(--danger)", marginBottom: 10 }}>{err}</div>}
+      {tab === "session" && manage && <SessionTab ctx={ctx} />}
       {tab === "mine" && (openModuleId
         ? <LearnModule ctx={ctx} moduleId={openModuleId} onBack={() => setOpenModuleId(null)} />
         : <MyTraining ctx={ctx} onOpen={setOpenModuleId} />)}
@@ -176,11 +177,13 @@ function MyTraining({ ctx, onOpen }) {
   );
 }
 
-function LearnModule({ ctx, moduleId, onBack }) {
+function LearnModule({ ctx, moduleId, onBack, employee = null }) {
   const { me, data, reload, setErr } = ctx;
   const module = data.modules.find(m => m.id === moduleId);
+  const subjectId = employee ? employee.id : me.employee_id;
+  const who = employee ? { employeeId: employee.id } : {};
   const [urls, setUrls] = useState(null);
-  const [record, setRecord] = useState(() => data.records.find(r => r.module_id === moduleId && r.employee_id === me.employee_id) || null);
+  const [record, setRecord] = useState(() => data.records.find(r => r.module_id === moduleId && r.employee_id === subjectId) || null);
   const [answers, setAnswers] = useState({});
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -197,10 +200,11 @@ function LearnModule({ ctx, moduleId, onBack }) {
     if (sending.current || record?.completed_at) return;
     sending.current = true;
     try {
-      const rec = await api({ action: "progress", moduleId, position }, "Could not save progress");
+      const rec = await api({ action: "progress", moduleId, position, ...who }, "Could not save progress");
       setRecord(rec);
     } catch (e) { setErr(e.message); } finally { sending.current = false; }
-  }, [moduleId, record?.completed_at, setErr]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [moduleId, record?.completed_at, setErr, employee?.id]);
 
   // Everything done but not marked complete (a module with no sign-off
   // whose completion failed earlier): a progress report retries it.
@@ -226,7 +230,7 @@ function LearnModule({ ctx, moduleId, onBack }) {
     if (quiz.some(q => answers[q.id] === undefined)) { setErr("Answer every question first."); return; }
     setBusy(true); setErr("");
     try {
-      const r = await api({ action: "quiz", moduleId, answers }, "Could not submit the quiz");
+      const r = await api({ action: "quiz", moduleId, answers, ...who }, "Could not submit the quiz");
       setResult(r); setRecord(r.record);
       if (!r.passed) setAnswers({});
       await reload();
@@ -239,7 +243,12 @@ function LearnModule({ ctx, moduleId, onBack }) {
 
   return (
     <div>
-      <button className="tr-btn tr-secondary" onClick={() => { reload(); onBack(); }} style={{ marginBottom: 10 }}>← All training</button>
+      <button className="tr-btn tr-secondary" onClick={() => { reload(); onBack(); }} style={{ marginBottom: 10 }}>{employee ? "← End session" : "← All training"}</button>
+      {employee && (
+        <div className="tr-card" style={{ borderColor: "var(--accent-2)", fontSize: 13 }}>
+          <b>Trainer-led session for {employee.name}.</b> Hand the device to {String(employee.name).split(" ")[0]}: they watch the video and answer the quiz themselves, then sign below. You sign off the hands-on part afterwards in <b>Sign-offs</b>.
+        </div>
+      )}
       <div className="tr-card">
         <div style={{ fontWeight: 700, fontSize: 16 }}>{module.title}</div>
         <div style={{ fontSize: 12, color: "var(--text-3)", marginBottom: 10 }}>{module.code} v{module.version_label}{module.description ? " · " + module.description : ""}</div>
@@ -255,7 +264,7 @@ function LearnModule({ ctx, moduleId, onBack }) {
         <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 10 }}>
           <span className={"tr-pill " + STATUS_PILL[st]}>{STATUS_LABEL[st]}</span>
           {!record?.video_completed_at && <span style={{ fontSize: 12, color: "var(--text-3)" }}>Watched {watchPercent(record, module)}%. Watch to the end to unlock {quiz.length ? "the quiz" : "the next step"}.</span>}
-          {st === "awaiting_signoff" && <span style={{ fontSize: 12 }}>Next: show a trainer you can do it on the floor. They'll sign you off.</span>}
+          {st === "awaiting_signoff" && <span style={{ fontSize: 12 }}>{employee ? `Next: watch ${employee.name} do it on the floor, then sign off in Sign-offs.` : "Next: show a trainer you can do it on the floor. They'll sign you off."}</span>}
           {st === "complete" && <span style={{ fontSize: 12 }}>Completed {fmtDate(record.completed_at)} · certificate {record.certificate_code}</span>}
         </div>
       </div>
@@ -277,7 +286,102 @@ function LearnModule({ ctx, moduleId, onBack }) {
           <button className="tr-btn tr-primary" disabled={busy} onClick={submitQuiz}>{busy ? "Checking…" : "Submit answers"}</button>
         </div>
       )}
-      {result?.passed && <div className="tr-card" style={{ color: "var(--accent-2)" }}>Passed with {result.score}%. {module.requires_signoff ? "A trainer will now sign off your hands-on demo." : "Training complete."}</div>}
+      {result?.passed && <div className="tr-card" style={{ color: "var(--accent-2)" }}>Passed with {result.score}%. {employee ? "Now sign below." : module.requires_signoff ? "A trainer will now sign off your hands-on demo." : "Training complete."}</div>}
+      {employee && st === "attest" && <AttestPanel ctx={ctx} module={module} employee={employee} onSigned={async rec => { setRecord(rec); await reload(); }} />}
+    </div>
+  );
+}
+
+// ---- Trainer-led sessions (staff without a login) -----------------------------
+
+function SessionTab({ ctx }) {
+  const { data } = ctx;
+  const staff = supervisableStaff(data.employees);
+  const active = data.modules.filter(m => m.status === "active").sort((a, b) => a.title.localeCompare(b.title));
+  const [employeeId, setEmployeeId] = useState("");
+  const [moduleId, setModuleId] = useState("");
+  const [running, setRunning] = useState(null);
+
+  if (running) return <LearnModule ctx={ctx} moduleId={running.moduleId} employee={running.employee} onBack={() => setRunning(null)} />;
+  const employee = staff.find(e => e.id === employeeId);
+  const recordFor = mid => data.records.find(r => r.module_id === mid && r.employee_id === employeeId);
+  return (
+    <div className="tr-card">
+      <div className="tr-h">Run a module for someone without a login</div>
+      <div style={{ fontSize: 12, color: "var(--text-3)", marginBottom: 10 }}>
+        For staff who don't have a ResinOps account. They watch and take the quiz on this device, then sign an attestation on screen. Their record, certificate and Gusto PDF are the same as everyone else's.
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(220px,1fr))", gap: 10, marginBottom: 10 }}>
+        <div><label className="tr-lbl">Employee</label>
+          <select className="tr-inp" value={employeeId} onChange={e => setEmployeeId(e.target.value)}>
+            <option value="">— choose —</option>
+            {staff.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
+          </select></div>
+        <div><label className="tr-lbl">Module</label>
+          <select className="tr-inp" value={moduleId} onChange={e => setModuleId(e.target.value)}>
+            <option value="">— choose —</option>
+            {active.map(m => {
+              const st = employeeId ? trainingStatus(recordFor(m.id), m) : null;
+              return <option key={m.id} value={m.id}>{m.title} ({m.code} v{m.version_label}){st ? ` · ${STATUS_LABEL[st]}` : ""}</option>;
+            })}
+          </select></div>
+      </div>
+      {!staff.length && <div style={{ fontSize: 12, color: "var(--text-3)", marginBottom: 8 }}>Everyone on the roster has a login (or there are no active employees).</div>}
+      <button className="tr-btn tr-primary" disabled={!employee || !moduleId} onClick={() => setRunning({ moduleId, employee })}>Start session ▶</button>
+    </div>
+  );
+}
+
+function AttestPanel({ ctx, module, employee, onSigned }) {
+  const { setErr } = ctx;
+  const canvasRef = useRef(null);
+  const drawing = useRef(false);
+  const [drawn, setDrawn] = useState(false);
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const g = c.getContext("2d");
+    g.fillStyle = "#ffffff"; g.fillRect(0, 0, c.width, c.height);
+    g.strokeStyle = "#111111"; g.lineWidth = 2.5; g.lineCap = "round"; g.lineJoin = "round";
+  }, []);
+
+  const point = e => {
+    const c = canvasRef.current, r = c.getBoundingClientRect();
+    return [((e.clientX - r.left) * c.width) / r.width, ((e.clientY - r.top) * c.height) / r.height];
+  };
+  function down(e) { e.preventDefault(); canvasRef.current.setPointerCapture?.(e.pointerId); drawing.current = true; const g = canvasRef.current.getContext("2d"); const [x, y] = point(e); g.beginPath(); g.moveTo(x, y); }
+  function move(e) { if (!drawing.current) return; e.preventDefault(); const g = canvasRef.current.getContext("2d"); const [x, y] = point(e); g.lineTo(x, y); g.stroke(); setDrawn(true); }
+  function up() { drawing.current = false; }
+  function clear() { const c = canvasRef.current, g = c.getContext("2d"); g.fillStyle = "#ffffff"; g.fillRect(0, 0, c.width, c.height); setDrawn(false); }
+
+  async function submit() {
+    if (!name.trim() || !drawn) { setErr("Type your name and sign in the box."); return; }
+    setBusy(true); setErr("");
+    try {
+      const rec = await api({ action: "attest", moduleId: module.id, employeeId: employee.id, attestedName: name.trim(), signaturePng: canvasRef.current.toDataURL("image/png") }, "Could not save the signature");
+      await onSigned(rec);
+    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+  }
+
+  return (
+    <div className="tr-card">
+      <div className="tr-h">Employee attestation</div>
+      <div style={{ fontSize: 13, marginBottom: 10 }}>
+        I watched the training video "{module.title}" ({module.code} v{module.version_label}) in full, answered the quiz myself, and understand the procedure.
+      </div>
+      <label className="tr-lbl">Your full name</label>
+      <input className="tr-inp" style={{ maxWidth: 320, marginBottom: 10 }} value={name} onChange={e => setName(e.target.value)} placeholder={employee.name} autoComplete="off" />
+      <label className="tr-lbl">Sign here</label>
+      <canvas ref={canvasRef} width={600} height={170}
+        style={{ width: "100%", maxWidth: 600, height: "auto", aspectRatio: "600 / 170", border: "1px solid var(--border)", borderRadius: 8, background: "#fff", touchAction: "none", display: "block", cursor: "crosshair" }}
+        onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerLeave={up} onPointerCancel={up} />
+      <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+        <button className="tr-btn tr-secondary" disabled={busy} onClick={clear}>Clear</button>
+        <button className="tr-btn tr-primary" disabled={busy || !drawn || !name.trim()} onClick={submit}>{busy ? "Saving…" : "Sign"}</button>
+      </div>
     </div>
   );
 }
@@ -616,6 +720,7 @@ function SignoffsTab({ ctx, queue }) {
       `Module: ${module.title} (${module.code} v${module.version_label})`,
       `Video completed: ${fmtDate(record.video_completed_at)}`,
       `Quiz: ${(module.quiz || []).length ? `${record.quiz_score}% (pass mark ${module.pass_mark}%)` : "none"}`,
+      ...(record.supervised_by ? [`Session: trainer-led; employee attestation signed as "${record.attested_name || ""}" on ${fmtDate(record.attested_at)}`] : []),
       `Notes: ${note || "-"}`,
     ].forEach(l => { pdf.text(pdf.splitTextToSize(l, 180), 14, y); y += 7; });
     y += 6;
@@ -640,7 +745,7 @@ function SignoffsTab({ ctx, queue }) {
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
               <div style={{ flex: 1, minWidth: 220 }}>
                 <b>{e?.name || "Employee"}</b> · {m.title} <span style={{ fontSize: 11, color: "var(--text-3)" }}>{m.code} v{m.version_label}</span>
-                <div style={{ fontSize: 11, color: "var(--text-3)" }}>Video {fmtDate(r.video_completed_at)}{(m.quiz || []).length ? ` · quiz ${r.quiz_score}% (${r.quiz_attempts} attempt${r.quiz_attempts === 1 ? "" : "s"})` : ""}</div>
+                <div style={{ fontSize: 11, color: "var(--text-3)" }}>Video {fmtDate(r.video_completed_at)}{(m.quiz || []).length ? ` · quiz ${r.quiz_score}% (${r.quiz_attempts} attempt${r.quiz_attempts === 1 ? "" : "s"})` : ""}{r.supervised_by ? " · trainer-led, employee signed" : ""}</div>
               </div>
               <input className="tr-inp" style={{ maxWidth: 300 }} placeholder="Notes from the demo (optional)" value={notes[r.id] || ""} onChange={ev => setNotes(n => ({ ...n, [r.id]: ev.target.value }))} />
               <button className="tr-btn tr-primary" disabled={own} title={own ? "Another trainer must sign off your own training" : ""} onClick={() => setSigning({ record: r, module: m, employee: e, note: notes[r.id] || "" })}>Sign off…</button>
@@ -745,23 +850,35 @@ function RecordsTab({ ctx }) {
     return [e?.name, m?.title, m?.code, r.certificate_code].some(s => String(s || "").toLowerCase().includes(q));
   }).sort((a, b) => String(emp.get(a.employee_id)?.name).localeCompare(String(emp.get(b.employee_id)?.name)) || String(b.completed_at || "").localeCompare(String(a.completed_at || "")));
 
-  function certPdf(records) {
+  // Trainer-led completions carry the employee's drawn signature onto the certificate.
+  async function signatureImage(r) {
+    if (!r.attestation_path) return null;
+    try {
+      const { url } = await api({ action: "attestation-url", recordId: r.id }, "Could not load the signature");
+      if (!url) return null;
+      const blob = await (await fetch(url)).blob();
+      return await new Promise((resolve, reject) => { const fr = new FileReader(); fr.onload = () => resolve(fr.result); fr.onerror = reject; fr.readAsDataURL(blob); });
+    } catch { return null; }
+  }
+  async function certPdf(records) {
     const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "letter" });
+    const images = await Promise.all(records.map(signatureImage));
     records.forEach((r, i) => {
       if (i) pdf.addPage("letter", "landscape");
       const m = mod.get(r.module_id);
-      drawCertificate(pdf, certificateFacts({ record: r, module: m, employee: emp.get(r.employee_id), document: m?.document_id ? docs.get(m.document_id) : null }), facilityName);
+      const facts = certificateFacts({ record: r, module: m, employee: emp.get(r.employee_id), document: m?.document_id ? docs.get(m.document_id) : null });
+      drawCertificate(pdf, { ...facts, attestationImage: images[i] }, facilityName);
     });
     return pdf;
   }
-  function one(r) {
-    try { const m = mod.get(r.module_id); downloadPdf(certPdf([r]), certificateFileName(emp.get(r.employee_id)?.name, m?.code, r.certificate_code)); }
+  async function one(r) {
+    try { const m = mod.get(r.module_id); downloadPdf(await certPdf([r]), certificateFileName(emp.get(r.employee_id)?.name, m?.code, r.certificate_code)); }
     catch (e) { setErr("Could not build the certificate: " + e.message); }
   }
-  function allFor(employeeId) {
+  async function allFor(employeeId) {
     const list = data.records.filter(r => r.employee_id === employeeId && r.completed_at);
     if (!list.length) return;
-    try { downloadPdf(certPdf(list), certificateFileName(emp.get(employeeId)?.name, "all-modules", new Date().toISOString().slice(0, 10))); }
+    try { downloadPdf(await certPdf(list), certificateFileName(emp.get(employeeId)?.name, "all-modules", new Date().toISOString().slice(0, 10))); }
     catch (e) { setErr("Could not build the certificates: " + e.message); }
   }
 

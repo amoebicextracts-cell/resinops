@@ -24,6 +24,7 @@ export const WATCH_COMPLETE_FRACTION = 0.95;
 export const MAX_PLAYBACK_RATE = 2;
 export const PROGRESS_SLACK_SECONDS = 15;
 export const REVIEW_LINK_MAX_DAYS = 90;
+export const MAX_ATTESTATION_BYTES = 200 * 1024;
 
 const isNonEmptyString = v => typeof v === 'string' && v.trim().length > 0;
 export const isUuid = v => typeof v === 'string' && UUID_RE.test(v);
@@ -189,15 +190,20 @@ export function validateModuleAction(body) {
   return base(body) || requireUuid(body, 'moduleId');
 }
 
+// Trainer-led sessions name the employee being trained; self-service doesn't.
+function optionalEmployee(body) {
+  if (body.employeeId !== undefined && !isUuid(body.employeeId)) return 'employeeId must be a valid UUID';
+  return null;
+}
 export function validateProgress(body) {
-  const err = validateModuleAction(body);
+  const err = validateModuleAction(body) || optionalEmployee(body);
   if (err) return err;
   if (typeof body.position !== 'number' || !Number.isFinite(body.position) || body.position < 0 || body.position > 36000) return 'position must be seconds into the video';
   return null;
 }
 
 export function validateQuizSubmit(body) {
-  const err = validateModuleAction(body);
+  const err = validateModuleAction(body) || optionalEmployee(body);
   if (err) return err;
   const a = body.answers;
   if (!a || typeof a !== 'object' || Array.isArray(a)) return 'answers must be an object';
@@ -264,6 +270,42 @@ export function validateTokenOnly(body) {
 }
 
 /** Problems with a signature offered as a hands-on sign-off, or null. */
+/** A drawn signature: a data:image/png;base64 URL of a real, small PNG. Returns the bytes or null. */
+export function decodeSignaturePng(dataUrl) {
+  const prefix = 'data:image/png;base64,';
+  if (typeof dataUrl !== 'string' || !dataUrl.startsWith(prefix)) return null;
+  const b64 = dataUrl.slice(prefix.length);
+  if (b64.length > Math.ceil(MAX_ATTESTATION_BYTES / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return null;
+  const buf = Buffer.from(b64, 'base64');
+  const magic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (buf.length < 64 || buf.length > MAX_ATTESTATION_BYTES || magic.some((b, i) => buf[i] !== b)) return null;
+  return buf;
+}
+
+const normName = s => String(s || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+/** The employee types their own name; it must be the roster name (case, spacing and punctuation aside). */
+export function namesMatch(typed, rosterName) {
+  const a = normName(typed);
+  return a.length > 0 && a === normName(rosterName);
+}
+
+export function validateAttest(body) {
+  const err = validateModuleAction(body) || requireUuid(body, 'employeeId');
+  if (err) return err;
+  if (!isNonEmptyString(body.attestedName) || body.attestedName.trim().length > 120) return 'Type the employee\'s full name';
+  if (!decodeSignaturePng(body.signaturePng)) return 'Draw a signature first';
+  return null;
+}
+
+export function validateRecordAction(body) {
+  return base(body) || requireUuid(body, 'recordId');
+}
+
+/** Trainer-led record still waiting for the employee's signed attestation. */
+export function needsAttestation(record) {
+  return !!(record && record.supervised_by && !record.user_id && !record.attested_at);
+}
+
 export const SIGNOFF_SIGNATURE_MAX_AGE_MS = 15 * 60_000;
 export function checkSignoffSignature(record, { facilityId, recordId, userId, now = Date.now() }) {
   if (!record) return 'Signature not found';
