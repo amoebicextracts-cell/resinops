@@ -378,8 +378,10 @@ function ModuleEditor({ ctx, moduleId, onClose }) {
     // detection never leaves a half-made module behind.
     let durationSeconds;
     if (kind === "video") {
+      setBusy(kind);
       durationSeconds = (await videoDuration(file)) ?? parseClock(manualLength);
       if (!durationSeconds) {
+        setBusy("");
         setNeedLength(true);
         setErr("This browser couldn't read the video's length. Enter it below (for example 12:34) and upload again.");
         return;
