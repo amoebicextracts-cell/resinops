@@ -125,3 +125,17 @@ test('raw flower pre-roll records are phased: test portion, random lab samples, 
     assert.ok(pdf.includes(s), s);
   assert.ok(!pdf.includes('Bulk oil'));
 });
+
+test('every record type has the METRC lab sample tag log for R&D and full panel testing', () => {
+  const batches = [
+    { id: 't1', name: 'Cart', cat: 'vape' },
+    { id: 't2', name: 'Grape Pie Raw Flower Pre-Roll', cat: 'pre_roll' },
+    { id: 't3', name: 'Infused Pre-Roll IPR', cat: 'pre_roll' },
+    { id: 't4', name: 'Blue Raz Dream 10mg Gummies', cat: 'edible' },
+  ];
+  for (const batch of batches) {
+    const pdf = buildHouseBatchRecordPdf({ batch }).output();
+    for (const s of ['METRC lab sample tags: R&D and full panel testing', 'METRC Sample Package Tag #', 'Date Pulled', 'Full panel'])
+      assert.ok(pdf.includes(s), `${batch.name}: ${s}`);
+  }
+});
