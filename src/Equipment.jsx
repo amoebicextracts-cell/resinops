@@ -217,7 +217,7 @@ export default function Equipment() {
               </div>
               <div style={{fontSize:11,color:"var(--text-3)",marginTop:-4,marginBottom:10}}>Footprint (sqft) is calculated automatically from width × depth once saved — used by the future ResinEx 3D facility layout view.</div>
               <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:10}}>
-                <div><label className="eq-lbl">PM / calibration frequency</label><select className="eq-sel" value={form.pmFreqDays} onChange={e=>setF("pmFreqDays",e.target.value)}>{PM_FREQ.map(p=><option key={p.v} value={p.v}>{p.l}</option>)}</select></div>
+                <div><label className="eq-lbl">PM / calibration frequency</label><select className="eq-sel" value={form.pmFreqDays||"none"} onChange={e=>setF("pmFreqDays",e.target.value)}>{PM_FREQ.map(p=><option key={p.v} value={p.v}>{p.l}</option>)}</select></div>
                 <div><label className="eq-lbl">Last service date</label><input type="date" className="eq-inp" value={form.lastServiceDate} onChange={e=>setF("lastServiceDate",e.target.value)} /></div>
               </div>
               <div style={{marginBottom:10}}><label className="eq-lbl">Notes</label><input className="eq-inp" value={form.notes} onChange={e=>setF("notes",e.target.value)} /></div>
