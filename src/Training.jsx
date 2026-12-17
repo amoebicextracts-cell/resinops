@@ -262,6 +262,9 @@ function LearnModule({ ctx, moduleId, onBack, employee = null }) {
         <TrainingPlayer
           videoUrl={urls?.videoUrl}
           captionsUrl={urls?.captionsUrl}
+          embedUrl={urls?.embedUrl}
+          externalUrl={urls?.externalUrl}
+          startAt={record?.watched_seconds || 0}
           onTime={onTime}
           onSeeking={onSeeking}
           onEnded={v => sendProgress(v.duration)}
@@ -421,7 +424,7 @@ function ModulesTab({ ctx }) {
                     <td><b style={{ color: "var(--text)" }}>{m.title}</b><div style={{ fontSize: 11 }}>{m.code}</div></td>
                     <td>v{m.version_label}</td>
                     <td><span className={"tr-pill " + (m.status === "active" ? "tr-pill-green" : m.status === "draft" ? "tr-pill-amber" : "tr-pill-grey")}>{m.status}</span></td>
-                    <td>{m.video_path ? fmtClock(m.duration_seconds) : <span style={{ color: "var(--danger)" }}>none</span>}</td>
+                    <td>{m.video_path ? fmtClock(m.duration_seconds) : m.external_video_url ? "YouTube · " + fmtClock(m.duration_seconds) : <span style={{ color: "var(--danger)" }}>none</span>}</td>
                     <td>{(m.quiz || []).length || "—"}</td>
                     <td>{assigned}</td>
                     <td>{done}</td>
@@ -475,6 +478,8 @@ function ModuleEditor({ ctx, moduleId, onClose }) {
           code: form.code, title: form.title, description: form.description, versionLabel: form.versionLabel,
           status: extra.status || form.status, documentId: form.documentId || null, documentVersionLabel: form.documentVersionLabel || null,
           passMark: Number(form.passMark), requiresSignoff: form.requiresSignoff, ...(questions ? { questions } : {}),
+          ...(extra.externalVideoUrl !== undefined ? { externalVideoUrl: extra.externalVideoUrl } : {}),
+          ...(extra.durationSeconds ? { durationSeconds: extra.durationSeconds } : {}),
         },
       }, "Could not save the module");
       await reload();
@@ -514,6 +519,18 @@ function ModuleEditor({ ctx, moduleId, onClose }) {
 
   const [manualLength, setManualLength] = useState("");
   const [needLength, setNeedLength] = useState(false);
+  const [ytLink, setYtLink] = useState(existing?.external_video_url || "");
+  const [ytLength, setYtLength] = useState(existing?.external_video_url && existing?.duration_seconds ? fmtClock(existing.duration_seconds) : "");
+
+  // Play a YouTube video instead of an upload (e.g. a state course that must
+  // be shown as published). An empty link removes it.
+  async function saveLink(link) {
+    const durationSeconds = link ? parseClock(ytLength) : undefined;
+    if (link && !durationSeconds) { setErr("Enter the YouTube video's length, for example 58:30 or 1:02:15."); return; }
+    setPreview(null);
+    const saved = await save({ externalVideoUrl: link || null, durationSeconds });
+    if (saved && !moduleId) onClose();
+  }
 
   async function openPreview() {
     try { setPreview(await api({ action: "video-url", moduleId }, "Could not load the video")); } catch (e) { setErr(e.message); }
@@ -555,7 +572,9 @@ function ModuleEditor({ ctx, moduleId, onClose }) {
       <div className="tr-card">
         <div className="tr-h">Video and captions</div>
         <div style={{ fontSize: 12, marginBottom: 8 }}>
-          {existing?.video_path ? <>Video: {fmtClock(existing.duration_seconds)} · {existing.video_size ? (existing.video_size / 1048576).toFixed(1) + " MB" : ""} <button className="tr-btn tr-secondary" onClick={openPreview}>Preview</button></> : "No video yet."}
+          {existing?.video_path ? <>Video: {fmtClock(existing.duration_seconds)} · {existing.video_size ? (existing.video_size / 1048576).toFixed(1) + " MB" : ""} <button className="tr-btn tr-secondary" onClick={openPreview}>Preview</button></>
+            : existing?.external_video_url ? <>YouTube video: {fmtClock(existing.duration_seconds)} · <a href={existing.external_video_url} target="_blank" rel="noopener noreferrer">{existing.external_video_url}</a> <button className="tr-btn tr-secondary" onClick={openPreview}>Preview</button></>
+            : "No video yet."}
           {existing?.captions_path ? " · captions attached" : ""}
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 6 }}>
@@ -574,7 +593,18 @@ function ModuleEditor({ ctx, moduleId, onClose }) {
           <button className="tr-btn tr-secondary" disabled={!!busy} onClick={() => upload("captions")}>{busy === "captions" ? "Uploading…" : "Upload captions (.vtt)"}</button>
         </div>
         <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 6 }}>MP4 or WebM up to 300 MB. Once anyone completes this version, the video and quiz are locked: save changes as a new version.</div>
-        {preview && <div style={{ marginTop: 10 }}><TrainingPlayer videoUrl={preview.videoUrl} captionsUrl={preview.captionsUrl} /></div>}
+        <div className="tr-box" style={{ marginTop: 10 }}>
+          <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 2 }}>Or play a YouTube video</div>
+          <div style={{ fontSize: 11, color: "var(--text-3)", marginBottom: 6 }}>For courses that must be shown as published, like New York's state RWT courses. It plays inside ResinOps, and watch time is the time the module page is open, so keep the hands-on sign-off on. A link replaces any uploaded video and captions.</div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <input className="tr-inp" style={{ flex: "2 1 260px", width: "auto" }} value={ytLink} onChange={e => setYtLink(e.target.value)} placeholder="https://youtu.be/..." disabled={!!busy} />
+            <input className="tr-inp" style={{ width: 120 }} value={ytLength} onChange={e => setYtLength(e.target.value)} placeholder="Length, e.g. 58:30" disabled={!!busy} />
+            <button className="tr-btn tr-secondary" disabled={!!busy || !ytLink.trim()} onClick={() => saveLink(ytLink.trim())}>{existing?.external_video_url ? "Update link" : "Use YouTube video"}</button>
+            {existing?.external_video_url && <button className="tr-btn tr-danger" disabled={!!busy} onClick={() => { setYtLink(""); setYtLength(""); saveLink(""); }}>Remove link</button>}
+          </div>
+          {ytLength && !parseClock(ytLength) ? <div style={{ fontSize: 11, color: "var(--danger)", marginTop: 4 }}>Use m:ss or h:mm:ss</div> : null}
+        </div>
+        {preview && <div style={{ marginTop: 10 }}><TrainingPlayer videoUrl={preview.videoUrl} captionsUrl={preview.captionsUrl} embedUrl={preview.embedUrl} externalUrl={preview.externalUrl} /></div>}
       </div>
 
       <div className="tr-card">

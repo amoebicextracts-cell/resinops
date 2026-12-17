@@ -1,7 +1,7 @@
 begin;
 
 create extension if not exists pgtap with schema extensions;
-select plan(40);
+select plan(43);
 
 insert into auth.users (
   id, instance_id, aud, role, email, encrypted_password,
@@ -123,6 +123,20 @@ select is(
 select throws_ok(
   $$update public.training_modules set document_version_label = '9.9' where id = 'a9000000-0000-0000-0000-000000000004'$$,
   'P0001', null, 'the SOP version a module teaches is locked once people have trained on it'
+);
+select throws_ok(
+  $$update public.training_modules set video_path = null, external_video_url = 'https://www.youtube.com/watch?v=ZctmImdCdOA' where id = 'a9000000-0000-0000-0000-000000000004'$$,
+  'P0001', null, 'a version people trained on cannot switch to a YouTube video'
+);
+
+-- YouTube videos: one canonical link, and never alongside an uploaded file.
+select throws_ok(
+  $$update public.training_modules set external_video_url = 'https://example.com/watch?v=ZctmImdCdOA' where id = 'a9000000-0000-0000-0000-000000000003'$$,
+  '23514', null, 'only a canonical YouTube watch link is stored'
+);
+select throws_ok(
+  $$update public.training_modules set external_video_url = 'https://www.youtube.com/watch?v=ZctmImdCdOA', video_path = 'p/x.mp4' where id = 'a9000000-0000-0000-0000-000000000003'$$,
+  '23514', null, 'a module cannot have both an uploaded video and a YouTube link'
 );
 
 -- Quiz attempts are atomic and a pass can't be overwritten.

@@ -120,6 +120,34 @@ export function isVideoComplete(watchedSeconds, duration) {
   return watchedSeconds >= Math.floor(duration * WATCH_COMPLETE_FRACTION);
 }
 
+// ---- YouTube videos ------------------------------------------------------
+// A module can play a YouTube video instead of an uploaded file, for courses
+// that must be shown as published (e.g. New York's state RWT courses). Only
+// YouTube: its privacy-enhanced embed host is the one frame-src the app allows.
+
+const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'youtube-nocookie.com', 'www.youtube-nocookie.com']);
+
+/** The 11-character video id from a YouTube link, or null if it isn't one. */
+export function youtubeVideoId(link) {
+  if (typeof link !== 'string' || link.length > 500) return null;
+  let u;
+  try { u = new URL(link.trim()); } catch { return null; }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+  const host = u.hostname.toLowerCase();
+  if (!YOUTUBE_HOSTS.has(host)) return null;
+  let id;
+  if (host === 'youtu.be') id = u.pathname.split('/')[1];
+  else if (u.pathname === '/watch') id = u.searchParams.get('v');
+  else id = (u.pathname.match(/^\/(?:embed|shorts|live)\/([^/]+)/) || [])[1];
+  return id && YOUTUBE_ID_RE.test(id) ? id : null;
+}
+
+/** The one stored form of a link (matches the database check). */
+export const youtubeWatchUrl = id => `https://www.youtube.com/watch?v=${id}`;
+/** Privacy-enhanced embed: no YouTube cookies until the viewer presses play. */
+export const youtubeEmbedUrl = id => `https://www.youtube-nocookie.com/embed/${id}?rel=0`;
+
 // ---- Tokens and codes ----------------------------------------------------
 
 export function createReviewToken() {
@@ -167,6 +195,11 @@ export function validateModuleSave(body) {
   if (m.durationSeconds !== undefined && m.durationSeconds !== null && (!Number.isInteger(m.durationSeconds) || m.durationSeconds < 1 || m.durationSeconds > 36000)) return 'durationSeconds must be a whole number of seconds';
   if (m.passMark !== undefined && (!Number.isInteger(m.passMark) || m.passMark < 1 || m.passMark > 100)) return 'Pass mark must be 1 to 100';
   if (m.requiresSignoff !== undefined && typeof m.requiresSignoff !== 'boolean') return 'requiresSignoff must be true or false';
+  if (m.externalVideoUrl !== undefined && m.externalVideoUrl !== null && m.externalVideoUrl !== '') {
+    if (!youtubeVideoId(m.externalVideoUrl)) return 'The video link must be a YouTube link (youtube.com/watch?v=... or youtu.be/...)';
+    // Completion is measured against the length, so a link always comes with one.
+    if (!Number.isInteger(m.durationSeconds)) return "Enter the YouTube video's length";
+  }
   if (m.questions !== undefined) {
     const q = splitQuiz(m.questions);
     if (q.error) return q.error;

@@ -55,6 +55,9 @@ import {
   validateReviewLinkRevoke,
   validateSignoff,
   validateTokenOnly,
+  youtubeEmbedUrl,
+  youtubeVideoId,
+  youtubeWatchUrl,
   decodeSignaturePng, namesMatch, needsAttestation, validateAttest, validateRecordAction,
 } from './_training.js';
 
@@ -114,7 +117,12 @@ async function contentLocked(admin, moduleId) {
 const isLockError = error => String(error?.message || '').includes('content is locked');
 
 async function signedMediaUrls(admin, module, seconds) {
-  const out = { videoUrl: null, captionsUrl: null };
+  const out = { videoUrl: null, captionsUrl: null, externalUrl: null, embedUrl: null };
+  const youtubeId = youtubeVideoId(module.external_video_url);
+  if (youtubeId) {
+    out.externalUrl = youtubeWatchUrl(youtubeId);
+    out.embedUrl = youtubeEmbedUrl(youtubeId);
+  }
   if (module.video_path) {
     const { data } = await admin.storage.from(BUCKET).createSignedUrl(module.video_path, seconds);
     out.videoUrl = data?.signedUrl || null;
@@ -148,6 +156,13 @@ async function moduleSave(ctx) {
   if (m.durationSeconds !== undefined) row.duration_seconds = m.durationSeconds;
   if (m.passMark !== undefined) row.pass_mark = m.passMark;
   if (m.requiresSignoff !== undefined) row.requires_signoff = m.requiresSignoff;
+  // One video source per module: a YouTube link replaces any uploaded video
+  // and its captions (the files are removed once the save succeeds).
+  if (m.externalVideoUrl !== undefined) {
+    const youtubeId = m.externalVideoUrl ? youtubeVideoId(m.externalVideoUrl) : null;
+    row.external_video_url = youtubeId ? youtubeWatchUrl(youtubeId) : null;
+    if (youtubeId) Object.assign(row, { video_path: null, video_size: null, video_sha256: null, captions_path: null });
+  }
   let quizSplit = m.questions !== undefined ? splitQuiz(m.questions) : null;
   let pendingStatus = null;
 
@@ -168,9 +183,13 @@ async function moduleSave(ctx) {
       || row.document_id !== (old.document_id ?? null) || row.document_version_label !== (old.document_version_label ?? null)
       || (row.duration_seconds !== undefined && row.duration_seconds !== old.duration_seconds)
       || (row.pass_mark !== undefined && row.pass_mark !== old.pass_mark)
-      || (row.requires_signoff !== undefined && row.requires_signoff !== old.requires_signoff);
+      || (row.requires_signoff !== undefined && row.requires_signoff !== old.requires_signoff)
+      || (row.external_video_url !== undefined && row.external_video_url !== (old.external_video_url ?? null));
     if (contentChanged && await contentLocked(admin, moduleId)) return sendApiError(res, 409, LOCKED_MESSAGE, requestId);
-    if (row.status === 'active' && !(old.video_path)) return sendApiError(res, 409, 'Upload the video before making the module active.', requestId);
+    const hasVideo = row.external_video_url !== undefined
+      ? !!(row.external_video_url || old.video_path)
+      : !!(old.video_path || old.external_video_url);
+    if (row.status === 'active' && !hasVideo) return sendApiError(res, 409, 'Upload the video or add a YouTube link before making the module active.', requestId);
     // Publishing is the LAST write: if the quiz is changing in this save,
     // hold the status change until the quiz has saved, so a failed quiz
     // save can never leave an active module without its quiz.
@@ -186,8 +205,12 @@ async function moduleSave(ctx) {
       return sendApiError(res, 502, 'Unable to save the module', requestId);
     }
     saved = data;
+    if (row.external_video_url) {
+      const replaced = [old.video_path, old.captions_path].filter(Boolean);
+      if (replaced.length) await admin.storage.from(BUCKET).remove(replaced);
+    }
   } else {
-    if (row.status === 'active') row.status = 'draft'; // no video yet
+    if (row.status === 'active' && !row.external_video_url) row.status = 'draft'; // no video yet
     const { data, error } = await admin.from('training_modules')
       .insert({ ...row, facility_id: facilityId, created_by: auth.user.id }).select('*').single();
     if (error?.code === '23505') return sendApiError(res, 409, `Version ${row.version_label} of ${row.code} already exists.`, requestId);
@@ -279,7 +302,7 @@ async function mediaConfirm(ctx) {
   if (listError || !object) return sendApiError(res, 409, 'Upload not found in storage. Try uploading again.', requestId);
 
   const update = kind === 'video'
-    ? { video_path: path, video_size: object.metadata?.size ?? null, video_sha256: null, duration_seconds: durationSeconds }
+    ? { video_path: path, video_size: object.metadata?.size ?? null, video_sha256: null, duration_seconds: durationSeconds, external_video_url: null }
     : { captions_path: path };
   // The database refuses a new video on a locked version, even if the
   // upload was started before the first learner finished.

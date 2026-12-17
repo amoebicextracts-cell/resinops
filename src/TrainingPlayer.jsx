@@ -3,14 +3,29 @@
 // Shared by the Training module (staff) and ReviewPage (review links).
 // ============================================================
 
-import { forwardRef, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { fmtClock } from "./lib/training";
 
 const TrainingPlayer = forwardRef(function TrainingPlayer(
-  { videoUrl, captionsUrl, onTime, onEnded, onSeeking, onSendFeedback, askName = false, feedbackNote },
+  { videoUrl, captionsUrl, embedUrl, externalUrl, startAt = 0, onTime, onEnded, onSeeking, onSendFeedback, askName = false, feedbackNote },
   ref,
 ) {
   const videoRef = useRef(null);
+  // A YouTube video plays in YouTube's own frame, which the page can't read.
+  // Watch time is the time this page stays open (from where the learner left
+  // off); the server caps it at real elapsed time, and the hands-on sign-off
+  // is the check that they actually watched.
+  const onTimeRef = useRef(onTime);
+  onTimeRef.current = onTime;
+  const openedAt = useRef({ base: 0, ms: 0 });
+  const youtubeSeconds = () => openedAt.current.base + Math.floor((Date.now() - openedAt.current.ms) / 1000);
+  useEffect(() => {
+    if (!embedUrl) return undefined;
+    openedAt.current = { base: Math.max(0, Math.floor(startAt || 0)), ms: Date.now() };
+    const timer = setInterval(() => onTimeRef.current?.(youtubeSeconds(), null), 1000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [embedUrl]);
   const [form, setForm] = useState(null); // { at, rating, comment, name }
   const [sending, setSending] = useState(false);
   const [msg, setMsg] = useState("");
@@ -23,7 +38,8 @@ const TrainingPlayer = forwardRef(function TrainingPlayer(
     const v = videoRef.current;
     if (v && !v.paused) v.pause();
     setMsg("");
-    setForm(f => ({ at: v ? Math.floor(v.currentTime) : 0, rating, comment: "", name: f?.name || "" }));
+    const at = embedUrl ? (onTime ? youtubeSeconds() : 0) : v ? Math.floor(v.currentTime) : 0;
+    setForm(f => ({ at, rating, comment: "", name: f?.name || "" }));
   }
 
   async function send() {
@@ -38,10 +54,28 @@ const TrainingPlayer = forwardRef(function TrainingPlayer(
     } catch (e) { setMsg(e.message); } finally { setSending(false); }
   }
 
-  if (!videoUrl) return <div style={{ padding: 24, textAlign: "center", color: "var(--text-3)" }}>No video uploaded for this module yet.</div>;
+  if (!videoUrl && !embedUrl) return <div style={{ padding: 24, textAlign: "center", color: "var(--text-3)" }}>No video for this module yet.</div>;
 
   return (
     <div>
+      {embedUrl ? (
+        <>
+          <div style={{ position: "relative", width: "100%", aspectRatio: "16 / 9", background: "#000", borderRadius: 8, overflow: "hidden" }}>
+            <iframe
+              src={embedUrl}
+              title="Training video (YouTube)"
+              allow="encrypted-media; picture-in-picture; fullscreen"
+              allowFullScreen
+              referrerPolicy="strict-origin-when-cross-origin"
+              style={{ position: "absolute", inset: 0, width: "100%", height: "100%", border: 0 }}
+            />
+          </div>
+          <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 4 }}>
+            YouTube video{onTime ? ". Keep this page open while you watch: your watch time is the time this page is open" : ""}.
+            {externalUrl && <> Won't play here? <a href={externalUrl} target="_blank" rel="noopener noreferrer">Open it on YouTube</a>{onTime ? " and leave this page open" : ""}.</>}
+          </div>
+        </>
+      ) : (
       <video
         ref={videoRef}
         src={videoUrl}
@@ -57,6 +91,7 @@ const TrainingPlayer = forwardRef(function TrainingPlayer(
       >
         {captionsUrl && <track kind="captions" src={captionsUrl} srcLang="en" label="English" default />}
       </video>
+      )}
 
       {onSendFeedback && (
         <div style={{ marginTop: 10 }}>
