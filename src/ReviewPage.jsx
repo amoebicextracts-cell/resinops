@@ -49,6 +49,8 @@ export default function ReviewPage({ token }) {
               <TrainingPlayer
                 videoUrl={info.videoUrl}
                 captionsUrl={info.captionsUrl}
+                embedUrl={info.embedUrl}
+                externalUrl={info.externalUrl}
                 askName
                 onSendFeedback={fb => post({ action: "feedback", token, ...fb })}
                 feedbackNote="Pause anywhere and leave a comment; it's pinned to that moment so the trainer can find it. Your name is shown with your comment."

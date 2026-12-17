@@ -23,6 +23,7 @@ import {
   validateSignoff,
   SIGNOFF_SIGNATURE_MAX_AGE_MS,
   decodeSignaturePng, namesMatch, needsAttestation, validateAttest,
+  youtubeEmbedUrl, youtubeVideoId, youtubeWatchUrl,
 } from '../api/_training.js';
 import {
   certificateFacts,
@@ -322,4 +323,31 @@ test('attestation names and signatures are checked', () => {
   assert.ok(validateAttest({ ...ok, employeeId: 'nope' }));
   assert.equal(needsAttestation({ supervised_by: 'u', user_id: null }), true);
   assert.equal(needsAttestation({ supervised_by: 'u', user_id: null, attested_at: 'x' }), false);
+});
+
+test('youtubeVideoId reads the usual YouTube link shapes and nothing else', () => {
+  const id = 'ZctmImdCdOA';
+  for (const link of [
+    `https://youtu.be/${id}`, `https://youtu.be/${id}?si=abc`, `https://www.youtube.com/watch?v=${id}`,
+    `https://youtube.com/watch?v=${id}&t=30s`, `https://m.youtube.com/watch?v=${id}`, `https://www.youtube.com/embed/${id}`,
+    `https://www.youtube-nocookie.com/embed/${id}?rel=0`, `https://www.youtube.com/shorts/${id}`, `https://www.youtube.com/live/${id}`,
+    ` https://youtu.be/${id} `,
+  ]) assert.equal(youtubeVideoId(link), id, link);
+  for (const link of [
+    null, '', 'not a link', `https://example.com/watch?v=${id}`, `https://youtube.com.evil.test/watch?v=${id}`,
+    `javascript:alert(1)//youtu.be/${id}`, 'https://youtu.be/short', `https://www.youtube.com/watch?v=${id}x`,
+    `https://www.youtube.com/playlist?list=${id}`, `ftp://youtu.be/${id}`,
+  ]) assert.equal(youtubeVideoId(link), null, String(link));
+  assert.equal(youtubeWatchUrl(id), `https://www.youtube.com/watch?v=${id}`);
+  assert.match(youtubeEmbedUrl(id), /^https:\/\/www\.youtube-nocookie\.com\/embed\/ZctmImdCdOA\?/);
+});
+
+test('validateModuleSave accepts a YouTube link only with a length', () => {
+  const facilityId = '78952b50-0ca9-4f03-835a-0e3636928584';
+  const base = { code: 'M01-STATE-OCM', title: 'State course', versionLabel: '1.0' };
+  assert.equal(validateModuleSave({ facilityId, module: { ...base, externalVideoUrl: 'https://youtu.be/ZctmImdCdOA', durationSeconds: 3600 } }), null);
+  assert.equal(validateModuleSave({ facilityId, module: { ...base, externalVideoUrl: null } }), null);
+  assert.equal(validateModuleSave({ facilityId, module: { ...base, externalVideoUrl: '' } }), null);
+  assert.match(validateModuleSave({ facilityId, module: { ...base, externalVideoUrl: 'https://youtu.be/ZctmImdCdOA' } }), /length/);
+  assert.match(validateModuleSave({ facilityId, module: { ...base, externalVideoUrl: 'https://vimeo.com/123', durationSeconds: 60 } }), /YouTube/);
 });
