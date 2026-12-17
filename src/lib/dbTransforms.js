@@ -865,6 +865,13 @@ for (const [table, map] of Object.entries(FIELD_OVERRIDES)) {
   }
 }
 
+// Select-option placeholders the UI uses for "no value" on columns that
+// can't hold text. The Equipment form's "No scheduled PM" option is 'none',
+// which Postgres rejects for the integer pm_interval_days; store NULL.
+const NULL_ON_WRITE = {
+  equipment: { pm_interval_days: 'none' },
+};
+
 /**
  * Transform a record from app format to Supabase format.
  * Renames fields and strips any that don't exist in the table schema.
@@ -874,6 +881,7 @@ export function transformForDb(tableName, record) {
   if (!schema) return record; // unknown table, pass through
 
   const overrides = FIELD_OVERRIDES[tableName] || {};
+  const nullOnWrite = NULL_ON_WRITE[tableName] || {};
   const validCols = new Set(schema);
   const result = {};
 
@@ -886,7 +894,8 @@ export function transformForDb(tableName, record) {
 
     // Only include if it's a valid column
     if (validCols.has(mappedKey)) {
-      result[mappedKey] = (value === "" || value === undefined) ? null : value;
+      const isEmpty = value === "" || value === undefined || value === nullOnWrite[mappedKey];
+      result[mappedKey] = isEmpty ? null : value;
     }
   }
 
