@@ -21,7 +21,7 @@ import { supabase, isSupabaseEnabled, getCurrentFacility } from "./lib/supabase"
 import {
   STATUS_LABEL, STATUS_PILL, trainingStatus, fmtClock, parseClock, watchPercent, supervisableStaff, needsAttestation, dueState, signoffQueue,
   feedbackSummary, sortFeedback, blankQuestion, quizProblems, cleanQuestions,
-  certificateFacts, certificateFileName, drawCertificate, csvCell,
+  certificateFacts, certificateFileName, drawCertificate, csvCell, uploadMimeType, withMimeType,
 } from "./lib/training";
 
 const PAGE = 1000;
@@ -502,9 +502,9 @@ function ModuleEditor({ ctx, moduleId, onClose }) {
     if (!id) { const saved = await save(); if (!saved) { setBusy(""); return; } id = saved.id; }
     setBusy(kind); setErr("");
     try {
-      const mimeType = kind === "video" ? (file.type || "video/mp4") : "text/vtt";
+      const mimeType = uploadMimeType(kind, file);
       const start = await api({ action: "media-upload-url", moduleId: id, kind, fileName: file.name, mimeType, fileSize: file.size }, "Could not start the upload");
-      const { error } = await supabase.storage.from("training-media").uploadToSignedUrl(start.path, start.token, file, { contentType: mimeType });
+      const { error } = await supabase.storage.from("training-media").uploadToSignedUrl(start.path, start.token, withMimeType(file, mimeType), { contentType: mimeType });
       if (error) throw new Error("Upload failed: " + error.message);
       await api({ action: "media-confirm", moduleId: id, kind, path: start.path, durationSeconds }, "Could not attach the file");
       await reload();
