@@ -51,6 +51,26 @@ export function fmtClock(seconds) {
   return (h ? `${h}:` : '') + `${mm}:${String(r).padStart(2, '0')}`;
 }
 
+/**
+ * The MIME type to store an upload under. Windows often gives .vtt files (and
+ * some .webm files) no type at all, so fall back to the kind and extension.
+ */
+export function uploadMimeType(kind, file) {
+  if (kind === 'captions') return 'text/vtt';
+  if (file?.type) return file.type;
+  return /\.webm$/i.test(file?.name || '') ? 'video/webm' : 'video/mp4';
+}
+
+/**
+ * Supabase Storage sends a File as multipart form data under the file's own
+ * type and ignores the contentType option, so an untyped file arrives as
+ * application/octet-stream and the bucket refuses it. Re-wrap it with the type.
+ */
+export function withMimeType(file, mimeType) {
+  if (file.type === mimeType) return file;
+  return new File([file], file.name, { type: mimeType, lastModified: file.lastModified });
+}
+
 /** "12:34" -> 754, "1:02:05" -> 3725, "90" -> 90; null if not a valid length. */
 export function parseClock(text) {
   const t = String(text ?? '').trim();

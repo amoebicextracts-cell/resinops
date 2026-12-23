@@ -323,3 +323,20 @@ test('attestation names and signatures are checked', () => {
   assert.equal(needsAttestation({ supervised_by: 'u', user_id: null }), true);
   assert.equal(needsAttestation({ supervised_by: 'u', user_id: null, attested_at: 'x' }), false);
 });
+
+test('uploads carry a MIME type even when the browser gives none (Windows .vtt)', async () => {
+  const { uploadMimeType, withMimeType } = await import('../src/lib/training.js');
+  const vtt = new File(['WEBVTT\n'], 'M19.vtt', { type: '' });
+  assert.equal(uploadMimeType('captions', vtt), 'text/vtt');
+  const typed = withMimeType(vtt, 'text/vtt');
+  assert.equal(typed.type, 'text/vtt');
+  assert.equal(typed.name, 'M19.vtt');
+  assert.equal(await typed.text(), 'WEBVTT\n');
+
+  assert.equal(uploadMimeType('video', new File(['x'], 'a.mp4', { type: 'video/mp4' })), 'video/mp4');
+  assert.equal(uploadMimeType('video', new File(['x'], 'a.webm', { type: '' })), 'video/webm');
+  assert.equal(uploadMimeType('video', new File(['x'], 'a.MP4', { type: '' })), 'video/mp4');
+
+  const mp4 = new File(['x'], 'a.mp4', { type: 'video/mp4' });
+  assert.equal(withMimeType(mp4, 'video/mp4'), mp4);
+});
