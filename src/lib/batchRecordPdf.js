@@ -336,6 +336,12 @@ export function buildHouseBatchRecordPdf(p) {
   } else {
     h2("5. QC Results, Yield Reconciliation and Waste");
   }
+  h3("METRC lab sample tags: R&D and full panel testing");
+  text("One row for every sample pulled for testing, R&D or full panel (compliance). Write the METRC package tag made for the sample and the date it was pulled; add rows on a continuation sheet if needed.", { size: 8.5, color: GREY });
+  table(["Test", "METRC Sample Package Tag #", "Date Pulled", "Qty / Wt (g)", "Pulled By", "Lab / Manifest #"],
+    [["R&D", "", "", "", "", ""], ["R&D", "", "", "", "", ""], ["R&D", "", "", "", "", ""],
+      ["Full panel", "", "", "", "", ""], ["Full panel", "", "", "", "", ""], ["Full panel", "", "", "", "", ""]],
+    [0.8, 1.9, 0.8, 0.8, 0.9, 1.2], 18);
   h3("Lab results (linked COAs)");
   if (qcTests.length) {
     table(["Lab", "Sample ID", "Reported", "Total THC %", "Total Terps %", "Micro", "Pest.", "Metals", "Result"],
