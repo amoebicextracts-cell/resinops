@@ -23,6 +23,8 @@ import {
   validateSignoff,
   SIGNOFF_SIGNATURE_MAX_AGE_MS,
   decodeSignaturePng, namesMatch, needsAttestation, validateAttest,
+  inPersonProblem, inPersonTimestamp, validateInPersonAttest, validateInPersonPrepare, validateInPersonRecord,
+  needsEmployeeEsign as apiNeedsEmployeeEsign,
 } from '../api/_training.js';
 import {
   certificateFacts,
@@ -34,6 +36,7 @@ import {
   quizProblems,
   reviewTokenFromPath,
   signoffQueue, supervisableStaff,
+  needsEmployeeEsign, inPersonCandidates,
   sortFeedback,
   trainingStatus,
   watchPercent,
@@ -322,4 +325,79 @@ test('attestation names and signatures are checked', () => {
   assert.ok(validateAttest({ ...ok, employeeId: 'nope' }));
   assert.equal(needsAttestation({ supervised_by: 'u', user_id: null }), true);
   assert.equal(needsAttestation({ supervised_by: 'u', user_id: null, attested_at: 'x' }), false);
+});
+
+// ---- in-person training ----------------------------------------------------
+
+const EMP = 'a1b2c3d4-0000-4000-8000-000000000001';
+const PNG = 'data:image/png;base64,' + Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(80)]).toString('base64');
+
+test('in-person payloads: date, score, evidence', () => {
+  const ok = { facilityId: 'f', recordId: REC, signatureId: SIG, trainedOn: '2026-12-28', quizScore: 100, evidence: 'Signed paper quiz on file' };
+  const today = '2026-12-28';
+  assert.equal(validateInPersonPrepare({ facilityId: 'f', moduleId: MOD, employeeId: EMP }), null);
+  assert.match(validateInPersonPrepare({ facilityId: 'f', moduleId: MOD }), /employeeId/);
+  assert.equal(validateInPersonRecord(ok, today), null);
+  assert.match(validateInPersonRecord({ ...ok, trainedOn: '2026-12-29' }, today), /future/);
+  assert.match(validateInPersonRecord({ ...ok, trainedOn: '2025-12-01' }, today), /last 365 days/);
+  assert.match(validateInPersonRecord({ ...ok, trainedOn: '12/28/2026' }, today), /YYYY-MM-DD/);
+  assert.match(validateInPersonRecord({ ...ok, quizScore: 101 }, today), /0 to 100/);
+  assert.match(validateInPersonRecord({ ...ok, quizScore: 92.5 }, today), /whole number/);
+  assert.match(validateInPersonRecord({ ...ok, evidence: '  ' }, today), /paper record/);
+  assert.match(validateInPersonRecord({ ...ok, signatureId: 'x' }, today), /signatureId/);
+  assert.equal(validateInPersonRecord({ ...ok, quizScore: undefined }, today), null);
+});
+
+test('in-person training must meet the pass mark and any hands-on requirement', () => {
+  const quizMod = { quiz: [{ id: 'q1' }], pass_mark: 100, requires_signoff: false };
+  assert.equal(inPersonProblem(quizMod, { quizScore: 100 }), null);
+  assert.match(inPersonProblem(quizMod, { quizScore: 93 }), /below the 100% pass mark/);
+  assert.match(inPersonProblem(quizMod, {}), /quiz score/);
+  const handsOn = { quiz: [], pass_mark: 80, requires_signoff: true };
+  assert.match(inPersonProblem(handsOn, {}), /hands-on/);
+  assert.equal(inPersonProblem(handsOn, { handsOnObserved: true }), null);
+});
+
+test('in-person timestamps: now if today, else midday that day', () => {
+  const now = new Date('2026-12-28T19:30:00Z');
+  assert.equal(inPersonTimestamp('2026-12-28', now), now.toISOString());
+  assert.equal(inPersonTimestamp('2026-12-20', now), '2026-12-20T12:00:00.000Z');
+});
+
+test('in-person employee signature: payload and pending state', () => {
+  assert.equal(validateInPersonAttest({ facilityId: 'f', recordId: REC, attestedName: 'Utah Perham', signaturePng: PNG }), null);
+  assert.match(validateInPersonAttest({ facilityId: 'f', recordId: REC, attestedName: '', signaturePng: PNG }), /full name/);
+  assert.match(validateInPersonAttest({ facilityId: 'f', recordId: REC, attestedName: 'Utah', signaturePng: 'nope' }), /signature/);
+  const done = { in_person_on: '2026-12-28', completed_at: '2026-12-28T19:00:00Z' };
+  for (const fn of [needsEmployeeEsign, apiNeedsEmployeeEsign]) {
+    assert.equal(fn(done), true);
+    assert.equal(fn({ ...done, attested_at: '2026-12-30T10:00:00Z' }), false);
+    assert.equal(fn({ completed_at: '2026-12-28T19:00:00Z' }), false);
+  }
+  // A trainer-led record completed in person never waits for the trainer-led attestation.
+  assert.equal(needsAttestation({ supervised_by: 'u1', in_person_on: '2026-12-28' }), false);
+});
+
+test('in-person candidates: active, not the trainer, not already complete', () => {
+  const employees = [
+    { id: 'e1', name: 'Utah Perham' }, { id: 'e2', name: 'Mary Plano' }, { id: 'e3', name: 'Gavin Carulli' },
+    { id: 'e4', name: 'Former', status: 'terminated' }, { id: 'me', name: 'Trainer' },
+  ];
+  const records = [{ module_id: 'm', employee_id: 'e2', completed_at: '2026-12-01T00:00:00Z' }, { module_id: 'm', employee_id: 'e3', completed_at: null }];
+  assert.deepEqual(inPersonCandidates(employees, records, 'm', 'me').map(e => e.name), ['Gavin Carulli', 'Utah Perham']);
+});
+
+test('in-person certificate wording', () => {
+  const base = {
+    record: { completed_at: '2026-12-28T19:00:00Z', video_completed_at: '2026-12-28T19:00:00Z', quiz_score: 100, quiz_attempts: 1, signoff_at: '2026-12-28T19:00:00Z', signoff_name: 'Head of Production', certificate_code: 'TRN-ABCD-EFGH-JKMN', in_person_on: '2026-12-28', in_person_trainer_name: 'Head of Production', in_person_evidence: 'Signed paper quiz on file' },
+    module: { title: 'Employee QC Samples', code: 'M19-QCSAMPLES', version_label: '1.1', quiz: [{ id: 'q1' }], pass_mark: 100 },
+    employee: { name: 'Utah Perham' },
+  };
+  const pending = certificateFacts(base);
+  assert.match(pending.session, /In person on December 28, 2026, led by Head of Production/);
+  assert.match(pending.session, /Signed paper quiz on file/);
+  assert.match(pending.session, /e-signature pending/);
+  assert.match(pending.signoff, /in-person training record/);
+  const signed = certificateFacts({ ...base, record: { ...base.record, attested_at: '2026-12-30T15:00:00Z', attested_name: 'Utah Perham' } });
+  assert.match(signed.session, /Employee e-signed as "Utah Perham" on December 30, 2026/);
 });
