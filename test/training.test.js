@@ -400,4 +400,6 @@ test('in-person certificate wording', () => {
   assert.match(pending.signoff, /in-person training record/);
   const signed = certificateFacts({ ...base, record: { ...base.record, attested_at: '2026-12-30T15:00:00Z', attested_name: 'Utah Perham' } });
   assert.match(signed.session, /Employee e-signed as "Utah Perham" on December 30, 2026/);
+  const long = certificateFacts({ ...base, record: { ...base.record, in_person_evidence: 'x'.repeat(500) } });
+  assert.ok(long.session.length < 330, 'long evidence is clipped on the certificate');
 });

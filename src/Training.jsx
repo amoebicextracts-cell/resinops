@@ -145,7 +145,8 @@ export default function Training() {
 // ---- Learner -----------------------------------------------------------------
 
 function MyTraining({ ctx, onOpen }) {
-  const { me, data } = ctx;
+  const { me, data, reload } = ctx;
+  const [esign, setEsign] = useState(null); // my in-person record I'm signing
   if (!me?.employee_id) {
     return <div className="tr-card">Your login isn't linked to an employee record yet, so training can't be recorded for you. Ask an admin to link it in <b>Employees → Login Access</b>.</div>;
   }
@@ -154,6 +155,11 @@ function MyTraining({ ctx, onOpen }) {
   const active = data.modules.filter(m => m.status === "active" || recordFor(m.id));
   const sorted = [...active].sort((a, b) => (assigned.has(b.id) - assigned.has(a.id)) || a.title.localeCompare(b.title));
   if (!sorted.length) return <div className="tr-card" style={{ color: "var(--text-3)" }}>No training modules yet.</div>;
+  if (esign) {
+    const self = data.employees.find(e => e.id === me.employee_id) || { id: me.employee_id, name: me.employee_name || "" };
+    return <AttestPanel ctx={ctx} module={data.modules.find(m => m.id === esign.module_id)} employee={self} inPersonRecord={esign}
+      onSigned={async () => { setEsign(null); await reload(); }} onCancel={() => setEsign(null)} />;
+  }
   return (
     <div>
       {sorted.map(m => {
@@ -172,6 +178,7 @@ function MyTraining({ ctx, onOpen }) {
               {st !== "complete" && rec && <div className="tr-bar" style={{ marginTop: 6, maxWidth: 260 }}><div style={{ width: watchPercent(rec, m) + "%" }} /></div>}
             </div>
             <span className={"tr-pill " + STATUS_PILL[st]}>{STATUS_LABEL[st]}</span>
+            {needsEmployeeEsign(rec) && <button className="tr-btn tr-secondary" onClick={() => setEsign(rec)}>Sign my in-person record…</button>}
             {due && <span className={"tr-pill " + (due === "overdue" ? "tr-pill-red" : "tr-pill-amber")}>{due === "overdue" ? "Overdue" : "Due soon"}</span>}
             <button className="tr-btn tr-primary" onClick={() => onOpen(m.id)}>{st === "complete" ? "Rewatch" : st === "not_started" ? "Start" : "Continue"}</button>
           </div>
@@ -872,7 +879,8 @@ function InPersonPanel({ ctx, onClose }) {
   const [handsOn, setHandsOn] = useState(false);
   const [notes, setNotes] = useState("");
   const [queue, setQueue] = useState([]);
-  const [signing, setSigning] = useState(null); // { record, employee }
+  const [signing, setSigning] = useState(null); // { record, employee, module }
+  const [preparing, setPreparing] = useState(false);
   const [doneNames, setDoneNames] = useState([]);
   const module = active.find(m => m.id === moduleId);
   const hasQuiz = (module?.quiz || []).length > 0;
@@ -892,26 +900,29 @@ function InPersonPanel({ ctx, onClose }) {
 
   async function stop(message) {
     if (message) setErr(message);
-    setSigning(null); setQueue([]);
+    setSigning(null); setQueue([]); setPreparing(false);
     await reload();
   }
-  async function next(list) {
+  // The module is fixed for the whole run: the form is locked while preparing or signing.
+  async function next(list, forModule) {
     if (!list.length) { await stop(null); return; }
     const [employee, ...rest] = list;
-    setQueue(rest);
+    setQueue(rest); setPreparing(true);
     try {
-      const record = await api({ action: "in-person-prepare", moduleId, employeeId: employee.id }, `Could not start ${employee.name}'s record`);
-      setSigning({ record, employee });
-    } catch (e) { await stop(e.message); }
+      const record = await api({ action: "in-person-prepare", moduleId: forModule.id, employeeId: employee.id }, `Could not start ${employee.name}'s record`);
+      setSigning({ record, employee, module: forModule });
+    } catch (e) { await stop(e.message); return; }
+    setPreparing(false);
   }
   function start() {
     const p = problem();
     if (p) { setErr(p); return; }
     setErr(""); setDoneNames([]);
-    next(candidates.filter(e => picked.includes(e.id)));
+    next(candidates.filter(e => picked.includes(e.id)), module);
   }
   async function signed(sig) {
-    const { record, employee } = signing;
+    const { record, employee, module } = signing;
+    const hasQuiz = (module.quiz || []).length > 0;
     try {
       await api({
         action: "in-person-record", recordId: record.id, signatureId: sig.id, trainedOn,
@@ -920,11 +931,12 @@ function InPersonPanel({ ctx, onClose }) {
       }, `Could not record ${employee.name}'s training`);
       setDoneNames(d => [...d, employee.name]);
       setPicked(p => p.filter(id => id !== employee.id));
-      await next(queue);
+      await next(queue, module);
     } catch (e) { await stop(e.message); }
   }
 
-  function buildPdf({ employee }) {
+  function buildPdf({ employee, module }) {
+    const hasQuiz = (module.quiz || []).length > 0;
     const pdf = new jsPDF();
     let y = 18;
     pdf.setFontSize(15); pdf.setFont(undefined, "bold"); pdf.text("In-Person Training Record", 14, y); y += 10;
@@ -938,13 +950,18 @@ function InPersonPanel({ ctx, onClose }) {
       `Record on file: ${evidence.trim()}`,
       `Employee e-signature: pending (signed paper record on file)`,
       `Notes: ${notes.trim() || "-"}`,
-    ].forEach(l => { pdf.text(pdf.splitTextToSize(l, 180), 14, y); y += 7; });
+    ].forEach(l => {
+      const lines = pdf.splitTextToSize(l, 180);
+      if (y + lines.length * 5 > 280) { pdf.addPage(); y = 18; }
+      pdf.text(lines, 14, y); y += 5 * lines.length + 2;
+    });
     y += 6;
+    if (y > 265) { pdf.addPage(); y = 18; }
     pdf.text(pdf.splitTextToSize("By signing I confirm I trained this employee in person on the date above: they watched the training video, completed the quiz on paper with the score shown, and the signed paper record is on file.", 180), 14, y);
     return pdf;
   }
 
-  const busy = !!signing || queue.length > 0;
+  const busy = preparing || !!signing || queue.length > 0;
   return (
     <div className="tr-card" style={{ borderColor: "var(--accent-2)" }}>
       <div className="tr-h">Record in-person training</div>
@@ -992,10 +1009,10 @@ function InPersonPanel({ ctx, onClose }) {
         <SignToConfirmModal
           key={signing.record.id}
           title={`Record in-person training: ${signing.employee.name}`}
-          description={`Confirms you trained ${signing.employee.name} in person on ${fmtDay(trainedOn)} on "${module.title}"${hasQuiz ? ` and they scored ${scoreNum}% on the paper quiz` : ""}. This completes the training and issues a certificate.${queue.length ? ` ${queue.length} more to sign after this.` : ""}`}
+          description={`Confirms you trained ${signing.employee.name} in person on ${fmtDay(trainedOn)} on "${signing.module.title}"${(signing.module.quiz || []).length ? ` and they scored ${scoreNum}% on the paper quiz` : ""}. This completes the training and issues a certificate.${queue.length ? ` ${queue.length} more to sign after this.` : ""}`}
           documentType="training_signoff"
           documentId={signing.record.id}
-          documentLabel={`In-person training: ${signing.employee.name} - ${module.code} v${module.version_label}`}
+          documentLabel={`In-person training: ${signing.employee.name} - ${signing.module.code} v${signing.module.version_label}`}
           facilityId={getCurrentFacility()}
           buildPdf={() => buildPdf(signing)}
           onSigned={signed}

@@ -173,6 +173,7 @@ export function certificateFileName(employeeName, moduleCode, code) {
   return `Training-Certificate_${safe(employeeName)}_${safe(moduleCode)}_${safe(code)}.pdf`;
 }
 
+const clip = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s));
 const fmtLong = iso => (iso ? new Date(iso).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }) : '-');
 
 /** The facts printed on one certificate. */
@@ -190,7 +191,7 @@ export function certificateFacts({ record, module, employee, document }) {
       ? `${record.signoff_name || 'Trainer'} on ${fmtLong(record.signoff_at)} (password-verified e-signature${record.in_person_on ? ', in-person training record' : ''})`
       : 'Not required for this module',
     session: record.in_person_on
-      ? `In person on ${fmtLong(`${record.in_person_on}T12:00:00Z`)}, led by ${record.in_person_trainer_name || record.signoff_name || 'the trainer'}. Record on file: ${record.in_person_evidence || '-'}. `
+      ? `In person on ${fmtLong(`${record.in_person_on}T12:00:00Z`)}, led by ${record.in_person_trainer_name || record.signoff_name || 'the trainer'}. Record on file: ${clip(record.in_person_evidence || '-', 120)}. `
         + (record.attested_at
           ? `Employee e-signed as "${record.attested_name || ''}" on ${fmtLong(record.attested_at)}.`
           : 'Employee e-signature pending; the signed paper record is on file.')
@@ -218,8 +219,8 @@ export function drawCertificate(pdf, facts, facilityName) {
     pdf.setFont('helvetica', 'bold'); pdf.setFontSize(10); pdf.text(label, 40, y);
     pdf.setFont('helvetica', 'normal');
     const lines = pdf.splitTextToSize(String(value), W - 120);
-    pdf.text(lines, 95, y);
-    y += 6 * Math.max(1, lines.length);
+    pdf.text(lines, 95, y, { lineHeightFactor: 1.3 });
+    y += 6 + 4.6 * (Math.max(1, lines.length) - 1);
   };
   if (facts.procedure) row('Procedure (SOP):', facts.procedure);
   row('Completed:', facts.completed);
@@ -228,8 +229,9 @@ export function drawCertificate(pdf, facts, facilityName) {
   row('Hands-on sign-off:', facts.signoff);
   if (facts.session) row('Session:', facts.session);
   if (facts.attestationImage) {
-    pdf.setFont('helvetica', 'bold'); pdf.setFontSize(10); pdf.text('Employee signature:', 40, y + 6);
-    try { pdf.addImage(facts.attestationImage, 'PNG', 95, y, 54, 16); } catch { /* unreadable image: the text line above still records it */ }
+    const sy = Math.min(y, H - 54); // stay clear of the certificate code and footer
+    pdf.setFont('helvetica', 'bold'); pdf.setFontSize(10); pdf.text('Employee signature:', 40, sy + 6);
+    try { pdf.addImage(facts.attestationImage, 'PNG', 95, sy, 54, 16); } catch { /* unreadable image: the text line above still records it */ }
   }
   pdf.setFont('helvetica', 'bold'); pdf.setFontSize(11);
   pdf.text(`Certificate ${facts.certificateCode}`, W / 2, H - 30, { align: 'center' });

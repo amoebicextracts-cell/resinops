@@ -718,7 +718,12 @@ async function inPersonRecord(ctx) {
     watched_seconds: Math.max(record.watched_seconds || 0, module.duration_seconds || 0),
     video_completed_at: record.video_completed_at || at,
     ...(hasQuiz ? { quiz_attempts: (record.quiz_attempts || 0) + 1, quiz_score: quizScore, quiz_passed_at: at } : {}),
+    // A trainer-led attestation from an earlier, unfinished session covered
+    // different training: drop it. The employee signs this record afterwards.
     supervised_by: null,
+    attested_name: null,
+    attested_at: null,
+    attestation_path: null,
     in_person_on: trainedOn,
     in_person_by: auth.user.id,
     in_person_trainer_name: trainerName,
@@ -733,6 +738,7 @@ async function inPersonRecord(ctx) {
     logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, done.error);
     return sendApiError(res, 502, 'Unable to record the in-person training', requestId);
   }
+  if (record.attestation_path) await admin.storage.from(BUCKET).remove([record.attestation_path]);
   return res.status(200).json({ data: done.record });
 }
 
