@@ -9,9 +9,12 @@
 //
 //   'manage' (owner / admin / manager in People & Labor) -- trainers
 //     module-save, module-quiz, media-upload-url, media-confirm, assign,
-//     signoff, feedback-resolve, review-link-create, review-link-revoke
+//     signoff, feedback-resolve, review-link-create, review-link-revoke,
+//     in-person-prepare, in-person-record
 //   'learn' (any other member who can see the section) and trainers
-//     video-url, progress, quiz, feedback
+//     video-url, progress, quiz, feedback,
+//     in-person-attest (the employee's own later e-signature, on their login
+//     or on a trainer's device)
 //     (progress and quiz need the caller's login linked to an employee)
 //
 // Reviewer links (no login): the browser sends the raw token; only its
@@ -56,6 +59,7 @@ import {
   validateSignoff,
   validateTokenOnly,
   decodeSignaturePng, namesMatch, needsAttestation, validateAttest, validateRecordAction,
+  inPersonProblem, inPersonTimestamp, validateInPersonAttest, validateInPersonPrepare, validateInPersonRecord,
 } from './_training.js';
 
 const BUCKET = 'training-media';
@@ -321,7 +325,7 @@ async function assign(ctx) {
   return res.status(200).json({ data });
 }
 
-async function completeRecord(admin, record, module, extra) {
+async function completeRecord(admin, record, module, extra, { notes } = {}) {
   const code = createCertificateCode();
   const { data, error } = await admin.from('training_records')
     .update({ ...extra, completed_at: new Date().toISOString(), certificate_code: code })
@@ -339,7 +343,7 @@ async function completeRecord(admin, record, module, extra) {
       title: `${module.title} (v${module.version_label})`,
       date: today(),
       trainer: data.signoff_name || 'ResinOps Training',
-      notes: `Completed in ResinOps Training. Certificate ${code}.`,
+      notes: notes ? `${notes} Certificate ${code}.` : `Completed in ResinOps Training. Certificate ${code}.`,
     },
   });
   if (appendError) logApiError({ route: ROUTE, facilityId: record.facility_id }, appendError);
@@ -642,6 +646,144 @@ async function feedback(ctx) {
   return res.status(200).json({ data });
 }
 
+// ---- in-person training ---------------------------------------------------------
+//
+// Group or classroom training recorded by the trainer: the employee watched
+// the video with the trainer and passed a paper quiz. Two steps, because the
+// trainer's e-signature is bound to the record id: in-person-prepare finds or
+// creates the record, then in-person-record completes it with that signature.
+// The employee can add their own e-signature later (in-person-attest).
+
+async function loadActiveEmployee(admin, facilityId, employeeId) {
+  const { data, error } = await admin.from('employees').select('id, name, status, user_id, facility_id').eq('id', employeeId).maybeSingle();
+  if (error) return { error: 'Unable to look up the employee', status: 502 };
+  if (!data || data.facility_id !== facilityId) return { error: 'Employee not found', status: 404 };
+  if (data.status === 'inactive' || data.status === 'terminated') return { error: 'This employee is not active', status: 409 };
+  return { employee: data };
+}
+
+async function inPersonPrepare(ctx) {
+  const { req, res, admin, requestId } = ctx;
+  const err = validateInPersonPrepare(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await requireManage(ctx);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const { facilityId, moduleId, employeeId } = req.body;
+  if (me.employeeId && me.employeeId === employeeId) return sendApiError(res, 403, 'You cannot record your own training. Ask another trainer.', requestId);
+  const found = await loadModule(admin, facilityId, moduleId);
+  if (found.error) return sendApiError(res, found.status, found.error, requestId);
+  if (found.module.status !== 'active') return sendApiError(res, 409, 'This module is not active', requestId);
+  const emp = await loadActiveEmployee(admin, facilityId, employeeId);
+  if (emp.error) return sendApiError(res, emp.status, emp.error, requestId);
+  const rec = await loadOrCreateRecord(admin, facilityId, found.module, employeeId, emp.employee.user_id || null);
+  if (rec.error) return sendApiError(res, 502, 'Unable to load the training record', requestId);
+  if (rec.record.completed_at) return sendApiError(res, 409, `${emp.employee.name} has already completed this module`, requestId);
+  return res.status(200).json({ data: rec.record });
+}
+
+async function inPersonRecord(ctx) {
+  const { req, res, admin, auth, requestId } = ctx;
+  const err = validateInPersonRecord(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await requireManage(ctx);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const { facilityId, recordId, signatureId, trainedOn, quizScore, evidence, notes } = req.body;
+
+  const { data: record, error } = await admin.from('training_records').select('*').eq('id', recordId).maybeSingle();
+  if (error) return sendApiError(res, 502, 'Unable to look up the record', requestId);
+  if (!record || record.facility_id !== facilityId) return sendApiError(res, 404, 'Training record not found', requestId);
+  if (record.completed_at) return sendApiError(res, 409, 'This training is already complete', requestId);
+  if (record.user_id === auth.user.id || (me.employeeId && me.employeeId === record.employee_id)) {
+    return sendApiError(res, 403, 'You cannot record your own training. Ask another trainer.', requestId);
+  }
+  const found = await loadModule(admin, facilityId, record.module_id);
+  if (found.error) return sendApiError(res, found.status, found.error, requestId);
+  const module = found.module;
+  if (module.status !== 'active') return sendApiError(res, 409, 'This module is not active', requestId);
+  const problem = inPersonProblem(module, req.body);
+  if (problem) return sendApiError(res, 409, problem, requestId);
+  const emp = await loadActiveEmployee(admin, facilityId, record.employee_id);
+  if (emp.error) return sendApiError(res, emp.status, emp.error, requestId);
+
+  const { data: sig } = await admin.from('signature_records')
+    .select('id, facility_id, signed_by, document_type, document_id, signed_at').eq('id', signatureId).maybeSingle();
+  const sigProblem = checkSignoffSignature(sig, { facilityId, recordId, userId: auth.user.id });
+  if (sigProblem) return sendApiError(res, 403, sigProblem, requestId);
+
+  const at = inPersonTimestamp(trainedOn);
+  const now = new Date().toISOString();
+  const trainerName = me.employeeName || auth.user.email;
+  const hasQuiz = (module.quiz || []).length > 0;
+  const done = await completeRecord(admin, record, module, {
+    watched_seconds: Math.max(record.watched_seconds || 0, module.duration_seconds || 0),
+    video_completed_at: record.video_completed_at || at,
+    ...(hasQuiz ? { quiz_attempts: (record.quiz_attempts || 0) + 1, quiz_score: quizScore, quiz_passed_at: at } : {}),
+    // A trainer-led attestation from an earlier, unfinished session covered
+    // different training: drop it. The employee signs this record afterwards.
+    supervised_by: null,
+    attested_name: null,
+    attested_at: null,
+    attestation_path: null,
+    in_person_on: trainedOn,
+    in_person_by: auth.user.id,
+    in_person_trainer_name: trainerName,
+    in_person_evidence: evidence.trim(),
+    signoff_by: auth.user.id,
+    signoff_name: trainerName,
+    signoff_at: now,
+    signoff_signature_id: signatureId,
+    signoff_notes: notes?.trim() || null,
+  }, { notes: `In-person training on ${trainedOn} (${evidence.trim()}); recorded in ResinOps Training.` });
+  if (done.error) {
+    logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, done.error);
+    return sendApiError(res, 502, 'Unable to record the in-person training', requestId);
+  }
+  if (record.attestation_path) await admin.storage.from(BUCKET).remove([record.attestation_path]);
+  return res.status(200).json({ data: done.record });
+}
+
+async function inPersonAttest(ctx) {
+  const { req, res, admin, auth, requestId } = ctx;
+  const err = validateInPersonAttest(req.body);
+  if (err) return sendApiError(res, 400, err, requestId);
+  const me = await whoAmI(auth, req.body.facilityId);
+  if (me.error) return sendApiError(res, me.status, me.error, requestId);
+  const { facilityId, recordId } = req.body;
+  const { data: record, error } = await admin.from('training_records').select('*').eq('id', recordId).maybeSingle();
+  if (error) return sendApiError(res, 502, 'Unable to look up the record', requestId);
+  if (!record || record.facility_id !== facilityId) return sendApiError(res, 404, 'Training record not found', requestId);
+  const self = !!me.employeeId && me.employeeId === record.employee_id;
+  if (me.access !== 'manage' && !self) return sendApiError(res, 403, 'Only the employee or a trainer can collect this signature', requestId);
+  if (!record.in_person_on || !record.completed_at) return sendApiError(res, 409, 'This is not a completed in-person training record', requestId);
+  if (record.attested_at) return sendApiError(res, 409, 'The employee has already signed this record', requestId);
+  const emp = await loadActiveEmployee(admin, facilityId, record.employee_id);
+  if (emp.error) return sendApiError(res, emp.status, emp.error, requestId);
+  if (!namesMatch(req.body.attestedName, emp.employee.name)) {
+    return sendApiError(res, 400, `Type the name as it appears on the roster: ${emp.employee.name}`, requestId);
+  }
+
+  const png = decodeSignaturePng(req.body.signaturePng);
+  const path = `${facilityId}/${record.module_id}/attest-${record.id}-${randomUUID()}.png`;
+  const { error: upError } = await admin.storage.from(BUCKET).upload(path, png, { contentType: 'image/png', upsert: false });
+  if (upError) {
+    logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, upError);
+    return sendApiError(res, 502, 'Unable to save the signature', requestId);
+  }
+  // The database allows this one change to a completed in-person record, once.
+  const { data, error: updError } = await admin.from('training_records')
+    .update({ attested_name: req.body.attestedName.trim(), attested_at: new Date().toISOString(), attestation_path: path })
+    .eq('id', record.id).is('attested_at', null).select('*').maybeSingle();
+  if (updError || !data) {
+    await admin.storage.from(BUCKET).remove([path]);
+    if (updError) {
+      logApiError({ requestId, route: ROUTE, userId: auth.user.id, facilityId }, updError);
+      return sendApiError(res, 502, 'Unable to save the signature', requestId);
+    }
+    return sendApiError(res, 409, 'The employee has already signed this record', requestId);
+  }
+  return res.status(200).json({ data });
+}
+
 // ---- trainer-led sessions -------------------------------------------------------
 
 async function attest(ctx) {
@@ -764,6 +906,9 @@ const AUTH_ACTIONS = {
   feedback: { run: feedback, limit: 300 },
   attest: { run: attest, limit: 120 },
   'attestation-url': { run: attestationUrl, limit: 600 },
+  'in-person-prepare': { run: inPersonPrepare, limit: 240 },
+  'in-person-record': { run: inPersonRecord, limit: 240 },
+  'in-person-attest': { run: inPersonAttest, limit: 120 },
 };
 
 const TOKEN_ACTIONS = {

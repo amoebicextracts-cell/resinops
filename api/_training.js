@@ -303,7 +303,58 @@ export function validateRecordAction(body) {
 
 /** Trainer-led record still waiting for the employee's signed attestation. */
 export function needsAttestation(record) {
-  return !!(record && record.supervised_by && !record.attested_at);
+  return !!(record && record.supervised_by && !record.attested_at && !record.in_person_on);
+}
+
+// ---- In-person training ------------------------------------------------------
+
+export const IN_PERSON_MAX_AGE_DAYS = 365;
+
+export function validateInPersonPrepare(body) {
+  return validateModuleAction(body) || requireUuid(body, 'employeeId');
+}
+
+/** The trainer's in-person record. Returns an error message or null. */
+export function validateInPersonRecord(body, today = new Date().toISOString().slice(0, 10)) {
+  const err = base(body) || requireUuid(body, 'recordId') || requireUuid(body, 'signatureId');
+  if (err) return err;
+  if (typeof body.trainedOn !== 'string' || !DATE_RE.test(body.trainedOn) || Number.isNaN(Date.parse(body.trainedOn))) return 'trainedOn must be a date (YYYY-MM-DD)';
+  if (body.trainedOn > today) return 'The training date cannot be in the future';
+  const oldest = new Date(Date.parse(today) - IN_PERSON_MAX_AGE_DAYS * 86400_000).toISOString().slice(0, 10);
+  if (body.trainedOn < oldest) return `The training date must be within the last ${IN_PERSON_MAX_AGE_DAYS} days`;
+  if (body.quizScore !== undefined && body.quizScore !== null && (!Number.isInteger(body.quizScore) || body.quizScore < 0 || body.quizScore > 100)) return 'quizScore must be a whole number from 0 to 100';
+  if (!isNonEmptyString(body.evidence) || body.evidence.trim().length > 500) return 'Say what paper record is on file (max 500 characters)';
+  if (body.handsOnObserved !== undefined && typeof body.handsOnObserved !== 'boolean') return 'handsOnObserved must be true or false';
+  if (!optionalString(body.notes, 2000)) return 'Notes are too long (max 2000 characters)';
+  return null;
+}
+
+/** Is this in-person record ready to complete for this module? Returns a problem or null. */
+export function inPersonProblem(module, body) {
+  if ((module.quiz || []).length) {
+    if (body.quizScore === undefined || body.quizScore === null) return 'Enter the paper quiz score';
+    if (body.quizScore < module.pass_mark) return `A score of ${body.quizScore}% is below the ${module.pass_mark}% pass mark, so the training is not complete. Retrain and re-quiz first.`;
+  }
+  if (module.requires_signoff && body.handsOnObserved !== true) return 'This module needs a hands-on demonstration: confirm you observed it';
+  return null;
+}
+
+/** When to stamp video/quiz times for an in-person record: now if trained today, else midday that day. */
+export function inPersonTimestamp(trainedOn, now = new Date()) {
+  return trainedOn === now.toISOString().slice(0, 10) ? now.toISOString() : `${trainedOn}T12:00:00.000Z`;
+}
+
+export function validateInPersonAttest(body) {
+  const err = validateRecordAction(body);
+  if (err) return err;
+  if (!isNonEmptyString(body.attestedName) || body.attestedName.trim().length > 120) return 'Type the employee\'s full name';
+  if (!decodeSignaturePng(body.signaturePng)) return 'Draw a signature first';
+  return null;
+}
+
+/** In-person completion still waiting for the employee's own e-signature. */
+export function needsEmployeeEsign(record) {
+  return !!(record && record.in_person_on && record.completed_at && !record.attested_at);
 }
 
 export const SIGNOFF_SIGNATURE_MAX_AGE_MS = 15 * 60_000;

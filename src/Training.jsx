@@ -20,6 +20,7 @@ import { authenticatedApiFetch, formatApiError } from "./lib/api";
 import { supabase, isSupabaseEnabled, getCurrentFacility } from "./lib/supabase";
 import {
   STATUS_LABEL, STATUS_PILL, trainingStatus, fmtClock, parseClock, watchPercent, supervisableStaff, needsAttestation, dueState, signoffQueue,
+  needsEmployeeEsign, inPersonCandidates,
   feedbackSummary, sortFeedback, blankQuestion, quizProblems, cleanQuestions,
   certificateFacts, certificateFileName, drawCertificate, csvCell,
 } from "./lib/training";
@@ -51,6 +52,9 @@ async function api(body, fallback) {
 }
 
 const fmtDate = s => (s ? new Date(s).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "—");
+// A calendar date (YYYY-MM-DD) shown as that same day in any time zone.
+const fmtDay = d => (d ? fmtDate(`${d}T12:00:00`) : "—");
+const localToday = () => { const n = new Date(); return new Date(n.getTime() - n.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
 
 function videoDuration(file) {
   return new Promise(resolve => {
@@ -141,7 +145,8 @@ export default function Training() {
 // ---- Learner -----------------------------------------------------------------
 
 function MyTraining({ ctx, onOpen }) {
-  const { me, data } = ctx;
+  const { me, data, reload } = ctx;
+  const [esign, setEsign] = useState(null); // my in-person record I'm signing
   if (!me?.employee_id) {
     return <div className="tr-card">Your login isn't linked to an employee record yet, so training can't be recorded for you. Ask an admin to link it in <b>Employees → Login Access</b>.</div>;
   }
@@ -150,6 +155,11 @@ function MyTraining({ ctx, onOpen }) {
   const active = data.modules.filter(m => m.status === "active" || recordFor(m.id));
   const sorted = [...active].sort((a, b) => (assigned.has(b.id) - assigned.has(a.id)) || a.title.localeCompare(b.title));
   if (!sorted.length) return <div className="tr-card" style={{ color: "var(--text-3)" }}>No training modules yet.</div>;
+  if (esign) {
+    const self = data.employees.find(e => e.id === me.employee_id) || { id: me.employee_id, name: me.employee_name || "" };
+    return <AttestPanel ctx={ctx} module={data.modules.find(m => m.id === esign.module_id)} employee={self} inPersonRecord={esign}
+      onSigned={async () => { setEsign(null); await reload(); }} onCancel={() => setEsign(null)} />;
+  }
   return (
     <div>
       {sorted.map(m => {
@@ -168,6 +178,7 @@ function MyTraining({ ctx, onOpen }) {
               {st !== "complete" && rec && <div className="tr-bar" style={{ marginTop: 6, maxWidth: 260 }}><div style={{ width: watchPercent(rec, m) + "%" }} /></div>}
             </div>
             <span className={"tr-pill " + STATUS_PILL[st]}>{STATUS_LABEL[st]}</span>
+            {needsEmployeeEsign(rec) && <button className="tr-btn tr-secondary" onClick={() => setEsign(rec)}>Sign my in-person record…</button>}
             {due && <span className={"tr-pill " + (due === "overdue" ? "tr-pill-red" : "tr-pill-amber")}>{due === "overdue" ? "Overdue" : "Due soon"}</span>}
             <button className="tr-btn tr-primary" onClick={() => onOpen(m.id)}>{st === "complete" ? "Rewatch" : st === "not_started" ? "Start" : "Continue"}</button>
           </div>
@@ -339,7 +350,9 @@ function SessionTab({ ctx }) {
   );
 }
 
-function AttestPanel({ ctx, module, employee, onSigned }) {
+// Trainer-led sessions sign before completion; in-person records (inPersonRecord) are
+// already complete and the employee adds their own signature later.
+function AttestPanel({ ctx, module, employee, onSigned, inPersonRecord = null, onCancel = null }) {
   const { setErr } = ctx;
   const canvasRef = useRef(null);
   const drawing = useRef(false);
@@ -368,16 +381,21 @@ function AttestPanel({ ctx, module, employee, onSigned }) {
     if (!name.trim() || !drawn) { setErr("Type your name and sign in the box."); return; }
     setBusy(true); setErr("");
     try {
-      const rec = await api({ action: "attest", moduleId: module.id, employeeId: employee.id, attestedName: name.trim(), signaturePng: canvasRef.current.toDataURL("image/png") }, "Could not save the signature");
+      const signed = { attestedName: name.trim(), signaturePng: canvasRef.current.toDataURL("image/png") };
+      const rec = inPersonRecord
+        ? await api({ action: "in-person-attest", recordId: inPersonRecord.id, ...signed }, "Could not save the signature")
+        : await api({ action: "attest", moduleId: module.id, employeeId: employee.id, ...signed }, "Could not save the signature");
       await onSigned(rec);
     } catch (e) { setErr(e.message); } finally { setBusy(false); }
   }
 
   return (
     <div className="tr-card">
-      <div className="tr-h">Employee attestation</div>
+      <div className="tr-h">Employee attestation{inPersonRecord ? `: ${employee.name}` : ""}</div>
       <div style={{ fontSize: 13, marginBottom: 10 }}>
-        I watched the training video "{module.title}" ({module.code} v{module.version_label}) in full, answered the quiz myself, and understand the procedure.
+        {inPersonRecord
+          ? <>I attended in-person training on "{module.title}" ({module.code} v{module.version_label}) on {fmtDay(inPersonRecord.in_person_on)}, watched the training video, answered the quiz myself on paper, and understand the procedure.</>
+          : <>I watched the training video "{module.title}" ({module.code} v{module.version_label}) in full, answered the quiz myself, and understand the procedure.</>}
       </div>
       <label className="tr-lbl">Your full name</label>
       <input className="tr-inp" style={{ maxWidth: 320, marginBottom: 10 }} value={name} onChange={e => setName(e.target.value)} placeholder={employee.name} autoComplete="off" />
@@ -388,6 +406,7 @@ function AttestPanel({ ctx, module, employee, onSigned }) {
       <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
         <button className="tr-btn tr-secondary" disabled={busy} onClick={clear}>Clear</button>
         <button className="tr-btn tr-primary" disabled={busy || !drawn || !name.trim()} onClick={submit}>{busy ? "Saving…" : "Sign"}</button>
+        {onCancel && <button className="tr-btn tr-secondary" disabled={busy} onClick={onCancel}>Cancel</button>}
       </div>
     </div>
   );
@@ -842,11 +861,175 @@ function FeedbackTab({ ctx }) {
   );
 }
 
+// ---- Trainer: record in-person training ------------------------------------------
+//
+// Group or classroom training: the trainer ran the video with the group and
+// graded a paper quiz. Pick the module and the people, then e-sign once per
+// person (each signature is bound to that person's record). The employee's
+// own e-signature can be added later from the pending list.
+
+function InPersonPanel({ ctx, onClose }) {
+  const { me, data, reload, setErr } = ctx;
+  const active = data.modules.filter(m => m.status === "active").sort((a, b) => a.title.localeCompare(b.title));
+  const [moduleId, setModuleId] = useState("");
+  const [picked, setPicked] = useState([]);
+  const [trainedOn, setTrainedOn] = useState(localToday);
+  const [score, setScore] = useState("100");
+  const [evidence, setEvidence] = useState("Signed paper quiz on file");
+  const [handsOn, setHandsOn] = useState(false);
+  const [notes, setNotes] = useState("");
+  const [queue, setQueue] = useState([]);
+  const [signing, setSigning] = useState(null); // { record, employee, module }
+  const [preparing, setPreparing] = useState(false);
+  const [doneNames, setDoneNames] = useState([]);
+  const module = active.find(m => m.id === moduleId);
+  const hasQuiz = (module?.quiz || []).length > 0;
+  const candidates = module ? inPersonCandidates(data.employees, data.records, module.id, me?.employee_id) : [];
+  const scoreNum = /^\d{1,3}$/.test(score.trim()) ? Number(score.trim()) : NaN;
+
+  function problem() {
+    if (!module) return "Choose a module.";
+    if (!picked.length) return "Tick at least one person.";
+    if (!trainedOn || trainedOn > localToday()) return "Enter the training date (not in the future).";
+    if (hasQuiz && !(scoreNum >= 0 && scoreNum <= 100)) return "Enter the paper quiz score (0 to 100).";
+    if (hasQuiz && scoreNum < module.pass_mark) return `${scoreNum}% is below the ${module.pass_mark}% pass mark: retrain and re-quiz before recording.`;
+    if (!evidence.trim()) return "Say what paper record is on file.";
+    if (module.requires_signoff && !handsOn) return "This module needs a hands-on demonstration: tick that you observed it.";
+    return null;
+  }
+
+  async function stop(message) {
+    if (message) setErr(message);
+    setSigning(null); setQueue([]); setPreparing(false);
+    await reload();
+  }
+  // The module is fixed for the whole run: the form is locked while preparing or signing.
+  async function next(list, forModule) {
+    if (!list.length) { await stop(null); return; }
+    const [employee, ...rest] = list;
+    setQueue(rest); setPreparing(true);
+    try {
+      const record = await api({ action: "in-person-prepare", moduleId: forModule.id, employeeId: employee.id }, `Could not start ${employee.name}'s record`);
+      setSigning({ record, employee, module: forModule });
+    } catch (e) { await stop(e.message); return; }
+    setPreparing(false);
+  }
+  function start() {
+    const p = problem();
+    if (p) { setErr(p); return; }
+    setErr(""); setDoneNames([]);
+    next(candidates.filter(e => picked.includes(e.id)), module);
+  }
+  async function signed(sig) {
+    const { record, employee, module } = signing;
+    const hasQuiz = (module.quiz || []).length > 0;
+    try {
+      await api({
+        action: "in-person-record", recordId: record.id, signatureId: sig.id, trainedOn,
+        quizScore: hasQuiz ? scoreNum : undefined, evidence: evidence.trim(),
+        handsOnObserved: module.requires_signoff ? handsOn : undefined, notes: notes.trim() || undefined,
+      }, `Could not record ${employee.name}'s training`);
+      setDoneNames(d => [...d, employee.name]);
+      setPicked(p => p.filter(id => id !== employee.id));
+      await next(queue, module);
+    } catch (e) { await stop(e.message); }
+  }
+
+  function buildPdf({ employee, module }) {
+    const hasQuiz = (module.quiz || []).length > 0;
+    const pdf = new jsPDF();
+    let y = 18;
+    pdf.setFontSize(15); pdf.setFont(undefined, "bold"); pdf.text("In-Person Training Record", 14, y); y += 10;
+    pdf.setFontSize(10); pdf.setFont(undefined, "normal");
+    [
+      `Employee: ${employee.name}`,
+      `Module: ${module.title} (${module.code} v${module.version_label})`,
+      `Training date: ${fmtDay(trainedOn)} (in person, led by ${me?.employee_name || "the trainer"})`,
+      `Quiz (paper): ${hasQuiz ? `${scoreNum}% (pass mark ${module.pass_mark}%)` : "none for this module"}`,
+      `Hands-on demonstration: ${module.requires_signoff ? "observed by the trainer" : "not required"}`,
+      `Record on file: ${evidence.trim()}`,
+      `Employee e-signature: pending (signed paper record on file)`,
+      `Notes: ${notes.trim() || "-"}`,
+    ].forEach(l => {
+      const lines = pdf.splitTextToSize(l, 180);
+      if (y + lines.length * 5 > 280) { pdf.addPage(); y = 18; }
+      pdf.text(lines, 14, y); y += 5 * lines.length + 2;
+    });
+    y += 6;
+    if (y > 265) { pdf.addPage(); y = 18; }
+    pdf.text(pdf.splitTextToSize("By signing I confirm I trained this employee in person on the date above: they watched the training video, completed the quiz on paper with the score shown, and the signed paper record is on file.", 180), 14, y);
+    return pdf;
+  }
+
+  const busy = preparing || !!signing || queue.length > 0;
+  return (
+    <div className="tr-card" style={{ borderColor: "var(--accent-2)" }}>
+      <div className="tr-h">Record in-person training</div>
+      <div style={{ fontSize: 12, color: "var(--text-3)", marginBottom: 10 }}>
+        For group or classroom training with a paper quiz. You e-sign once per person; each record completes with a certificate. The employee can e-sign later from the pending list below.
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(200px,1fr))", gap: 10, marginBottom: 10 }}>
+        <div><label className="tr-lbl">Module</label>
+          <select className="tr-inp" value={moduleId} disabled={busy} onChange={e => { setModuleId(e.target.value); setPicked([]); setDoneNames([]); }}>
+            <option value="">— choose —</option>
+            {active.map(m => <option key={m.id} value={m.id}>{m.title} ({m.code} v{m.version_label})</option>)}
+          </select></div>
+        <div><label className="tr-lbl">Training date</label>
+          <input className="tr-inp" type="date" value={trainedOn} max={localToday()} disabled={busy} onChange={e => setTrainedOn(e.target.value)} /></div>
+        {hasQuiz && <div><label className="tr-lbl">Paper quiz score % (pass {module.pass_mark}%)</label>
+          <input className="tr-inp" inputMode="numeric" value={score} disabled={busy} onChange={e => setScore(e.target.value)} /></div>}
+        <div><label className="tr-lbl">Record on file</label>
+          <input className="tr-inp" value={evidence} maxLength={500} disabled={busy} onChange={e => setEvidence(e.target.value)} /></div>
+      </div>
+      {module && (
+        <div style={{ marginBottom: 10 }}>
+          <label className="tr-lbl">People trained ({picked.length} ticked)</label>
+          {!candidates.length && <div style={{ fontSize: 12, color: "var(--text-3)" }}>Everyone active has already completed this module.</div>}
+          <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
+            {candidates.map(e => (
+              <label key={e.id} style={{ fontSize: 13, cursor: "pointer" }}>
+                <input type="checkbox" disabled={busy} checked={picked.includes(e.id)} onChange={ev => setPicked(p => ev.target.checked ? [...p, e.id] : p.filter(id => id !== e.id))} /> {e.name}
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+      {module?.requires_signoff && (
+        <label style={{ display: "block", fontSize: 13, marginBottom: 10 }}>
+          <input type="checkbox" disabled={busy} checked={handsOn} onChange={e => setHandsOn(e.target.checked)} /> I observed each person do the hands-on part correctly
+        </label>
+      )}
+      <input className="tr-inp" style={{ marginBottom: 10 }} placeholder="Notes (optional), e.g. group session, video shown on the office screen" value={notes} maxLength={2000} disabled={busy} onChange={e => setNotes(e.target.value)} />
+      {doneNames.length > 0 && <div style={{ fontSize: 12, color: "var(--accent-2)", marginBottom: 8 }}>Recorded: {doneNames.join(", ")}.</div>}
+      <div style={{ display: "flex", gap: 8 }}>
+        <button className="tr-btn tr-primary" disabled={busy || !module || !picked.length} onClick={start}>{busy ? "Signing…" : `Sign and record${picked.length > 1 ? ` (${picked.length} people)` : ""}`}</button>
+        <button className="tr-btn tr-secondary" disabled={busy} onClick={onClose}>Close</button>
+      </div>
+      {signing && (
+        <SignToConfirmModal
+          key={signing.record.id}
+          title={`Record in-person training: ${signing.employee.name}`}
+          description={`Confirms you trained ${signing.employee.name} in person on ${fmtDay(trainedOn)} on "${signing.module.title}"${(signing.module.quiz || []).length ? ` and they scored ${scoreNum}% on the paper quiz` : ""}. This completes the training and issues a certificate.${queue.length ? ` ${queue.length} more to sign after this.` : ""}`}
+          documentType="training_signoff"
+          documentId={signing.record.id}
+          documentLabel={`In-person training: ${signing.employee.name} - ${signing.module.code} v${signing.module.version_label}`}
+          facilityId={getCurrentFacility()}
+          buildPdf={() => buildPdf(signing)}
+          onSigned={signed}
+          onCancel={() => stop(null)}
+        />
+      )}
+    </div>
+  );
+}
+
 // ---- Trainer: records & certificates --------------------------------------------
 
 function RecordsTab({ ctx }) {
-  const { data, facilityName, setErr } = ctx;
+  const { data, facilityName, setErr, reload } = ctx;
   const [search, setSearch] = useState("");
+  const [showInPerson, setShowInPerson] = useState(false);
+  const [esign, setEsign] = useState(null); // in-person record the employee is signing now
   const emp = useMemo(() => new Map(data.employees.map(e => [e.id, e])), [data.employees]);
   const mod = useMemo(() => new Map(data.modules.map(m => [m.id, m])), [data.modules]);
   const docs = useMemo(() => new Map(data.documents.map(d => [d.id, d])), [data.documents]);
@@ -893,11 +1076,40 @@ function RecordsTab({ ctx }) {
   }
 
   const completedBy = new Set(data.records.filter(r => r.completed_at).map(r => r.employee_id));
+  const pendingEsign = data.records.filter(needsEmployeeEsign)
+    .sort((a, b) => String(emp.get(a.employee_id)?.name).localeCompare(String(emp.get(b.employee_id)?.name)));
   return (
     <div>
-      <div className="tr-card" style={{ fontSize: 12 }}>
-        Completion certificates are PDFs you can upload to an employee's documents in your payroll/HR system (for example Gusto). Use <b>All certificates</b> to get one PDF per employee with a page per completed module.
+      <div className="tr-card" style={{ fontSize: 12, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <div style={{ flex: 1, minWidth: 260 }}>
+          Completion certificates are PDFs you can upload to an employee's documents in your payroll/HR system (for example Gusto). Use <b>All certificates</b> to get one PDF per employee with a page per completed module.
+        </div>
+        <button className="tr-btn tr-primary" onClick={() => setShowInPerson(v => !v)}>{showInPerson ? "Close in-person form" : "＋ Record in-person training"}</button>
       </div>
+      {showInPerson && <InPersonPanel ctx={ctx} onClose={() => setShowInPerson(false)} />}
+      {esign && (
+        <AttestPanel ctx={ctx} module={mod.get(esign.module_id)} employee={emp.get(esign.employee_id)} inPersonRecord={esign}
+          onSigned={async () => { setEsign(null); await reload(); }} onCancel={() => setEsign(null)} />
+      )}
+      {pendingEsign.length > 0 && !esign && (
+        <div className="tr-card">
+          <div className="tr-h">Employee e-signatures pending ({pendingEsign.length})</div>
+          <div style={{ fontSize: 12, color: "var(--text-3)", marginBottom: 8 }}>
+            Completed in person; the signed paper record is the record until the employee e-signs. When they're here, hand them this device.
+          </div>
+          {pendingEsign.map(r => {
+            const m = mod.get(r.module_id), e = emp.get(r.employee_id);
+            return (
+              <div key={r.id} style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", padding: "6px 0", borderTop: "1px solid var(--border)" }}>
+                <div style={{ flex: 1, minWidth: 220, fontSize: 13 }}>
+                  <b>{e?.name || "Employee"}</b> · {m ? `${m.code} v${m.version_label}` : "module"} <span style={{ fontSize: 11, color: "var(--text-3)" }}>in person {fmtDay(r.in_person_on)} · {r.in_person_evidence}</span>
+                </div>
+                <button className="tr-btn tr-secondary" disabled={!m || !e} onClick={() => setEsign(r)}>Employee signs now…</button>
+              </div>
+            );
+          })}
+        </div>
+      )}
       <div style={{ display: "flex", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
         <input className="tr-inp" style={{ maxWidth: 320 }} placeholder="Search name, module or certificate code (TRN-…)" value={search} onChange={e => setSearch(e.target.value)} />
         <div style={{ flex: 1 }} />
@@ -917,7 +1129,10 @@ function RecordsTab({ ctx }) {
                   <td><span className={"tr-pill " + STATUS_PILL[st]}>{STATUS_LABEL[st]}</span></td>
                   <td>{r.video_completed_at ? fmtDate(r.video_completed_at) : watchPercent(r, m) + "%"}</td>
                   <td>{r.quiz_score != null ? `${r.quiz_score}% (${r.quiz_attempts})` : "—"}</td>
-                  <td>{r.signoff_at ? `${r.signoff_name} · ${fmtDate(r.signoff_at)}` : "—"}</td>
+                  <td>
+                    {r.signoff_at ? `${r.signoff_name} · ${fmtDate(r.signoff_at)}` : "—"}
+                    {r.in_person_on && <div style={{ fontSize: 11 }}>In person {fmtDay(r.in_person_on)}{needsEmployeeEsign(r) ? <span className="tr-pill tr-pill-amber" style={{ marginLeft: 6 }}>employee e-sign pending</span> : " · employee e-signed"}</div>}
+                  </td>
                   <td style={{ fontFamily: "monospace" }}>{r.certificate_code || "—"}</td>
                   <td>{r.completed_at && <button className="tr-btn tr-secondary" onClick={() => one(r)}>PDF</button>}</td>
                 </tr>
